@@ -34,8 +34,25 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
 - `conversation_handler.rs` — Single-pass steering chat handler and deterministic mock delta extractor.
 - `nodes.rs` — All diagnostic, security-audit, 3-tier rollback, phased execution, and verification nodes, including quote-aware `Invoke-PhaseN` splitting.
 - `graph.rs` — Closed-loop async workflow executor with bounded max-3 parallel `Evidence_SubGraph` workers, Tavily bypass, mandatory interactive pauses, and post-reboot resume.
-- `server.rs` — Authenticated local WebSocket IPC server (`ws://127.0.0.1:<port>`).
-- `main.rs` — CLI entry point (`--dev`, `--server`, `--port`, `--resume-session`, `--mock-issue`, `--inject-exit`, `--db-path`, `--parent-pid`, `--storage-dir`).
+- `stats/` — Lightweight native Windows system telemetry & per-metric alarms (inspired by [`exelban/stats`](https://github.com/exelban/stats)):
+  - `stats/metrics.rs` — Typed structs & `MetricKind` enum (`cpu_usage_pct`, `memory_usage_pct`, `swap_usage_pct`, `disk_usage_pct`, `disk_read_bytes_per_sec`, `disk_write_bytes_per_sec`, `network_rx_bytes_per_sec`, `network_tx_bytes_per_sec`, `battery_pct`, `gpu_vram_usage_pct`, `cpu_temp_c`, `gpu_temp_c`).
+  - `stats/windows.rs` — Direct Win32/IP Helper/DXGI collectors (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetLogicalDrives`, `GetDiskFreeSpaceExW`, `IOCTL_DISK_PERFORMANCE`, `GetIfTable2`, `GetSystemPowerStatus`, `IDXGIAdapter3::QueryVideoMemoryInfo`, opt-in `CreateToolhelp32Snapshot` top processes) with zero PowerShell/WMI spawning.
+  - `stats/alarms.rs` — `AlarmEngine` with `above`/`below` operators, `info`/`warning`/`critical` severities, sustained consecutive-sample debouncing, hysteresis auto-resolution, cooldown throttling, and default rules for every metric.
+  - `stats/service.rs` — Background Tokio polling task (`2s` default interval, bounded 60-sample ring buffer) persisting alarm rules & events in SQLite (`stats_alarm_rules`, `stats_alarm_events`).
+- `server.rs` — Authenticated local WebSocket IPC server (`ws://127.0.0.1:<port>`), including subscriber-only `stats_update` streaming and broadcast `stats_alarm_triggered` / `stats_alarm_resolved` alerts.
+- `main.rs` — CLI entry point (`--dev`, `--server`, `--port`, `--resume-session`, `--mock-issue`, `--inject-exit`, `--db-path`, `--parent-pid`, `--storage-dir`, `--stats-once`, `--stats-watch <SECS>`, `--stats-procs`).
+
+## Windows Stats & Alarms IPC Events
+
+**Client → Server:**
+- `stats_subscribe` / `stats_unsubscribe` — Toggle live `stats_update` pushes for this connection (zero push overhead when unsubscribed).
+- `stats_snapshot` (`{ include_processes?: bool }`) — On-demand telemetry snapshot.
+- `stats_history` — Bounded in-memory ring-buffer history.
+- `stats_get_alarms` / `stats_set_alarm` / `stats_delete_alarm` — Manage per-metric `AlarmRule`s persisted in SQLite.
+- `stats_get_alarm_history` (`{ limit?: number }`) — Query persisted alarm trigger/resolve history.
+
+**Server → Client:**
+- `stats_update`, `stats_history_data`, `stats_alarms_data`, `stats_alarm_triggered`, `stats_alarm_resolved`, `stats_alarm_history`.
 
 ## Bundled Config (`config/`)
 
@@ -53,6 +70,12 @@ cargo build --release
 
 # Run all unit & end-to-end integration tests
 cargo test
+
+# Print a single Windows system stats JSON snapshot (with top processes)
+cargo run --release -- --stats-once --stats-procs
+
+# Stream live stats & alarm alerts every 2 seconds
+cargo run --release -- --stats-watch 2
 
 # Run standalone mock diagnostic (matches Python CLI)
 cargo run --release -- --dev --mock-issue "No sound from speakers"
