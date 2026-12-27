@@ -168,6 +168,19 @@ fn test_db_single_active_session_and_crash_lock() {
     // Config round-trip
     db.set_config("theme", "black").unwrap();
     assert_eq!(db.get_config("theme", None).unwrap().as_deref(), Some("black"));
+
+    // Path traversal regression check: delete_session(".." or ".") must NEVER wipe data_root
+    let sentinel = dir.path().join("sentinel.txt");
+    fs::write(&sentinel, "keep").unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let valid_sess_dir = sessions_dir.join("valid-sess");
+    fs::create_dir_all(&valid_sess_dir).unwrap();
+    let _ = db.delete_session("..", Some(dir.path()), Some(dir.path()));
+    let _ = db.delete_session(".", Some(dir.path()), Some(dir.path()));
+    assert!(sentinel.exists(), "delete_session traversal wiped data root!");
+    assert!(valid_sess_dir.exists(), "delete_session traversal wiped sibling session!");
+    let _ = db.delete_session("valid-sess", Some(dir.path()), Some(dir.path()));
+    assert!(!valid_sess_dir.exists());
 }
 
 #[test]

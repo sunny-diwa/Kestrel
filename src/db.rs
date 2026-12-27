@@ -119,31 +119,47 @@ fn valid_thread_id_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("valid thread_id regex"))
 }
 
+fn is_safe_thread_id(thread_id: &str) -> bool {
+    !thread_id.is_empty()
+        && thread_id != "."
+        && thread_id != ".."
+        && !thread_id.contains("..")
+        && valid_thread_id_regex().is_match(thread_id)
+}
+
+fn remove_child_dir_strict(parent: &Path, child_name: &str) {
+    let target = parent.join(child_name);
+    if !target.exists() {
+        return;
+    }
+    let (Ok(canon_parent), Ok(canon_target)) = (fs::canonicalize(parent), fs::canonicalize(&target))
+    else {
+        return;
+    };
+    if canon_target != canon_parent && canon_target.starts_with(&canon_parent) {
+        let _ = fs::remove_dir_all(&canon_target);
+    }
+}
+
 /// Remove per-session `%LOCALAPPDATA%\FixAI\sessions\<id>` and `%ProgramData%\FixAI\staging\<id>`.
 pub fn cleanup_session_artifacts(
     thread_id: &str,
     session_base_dir: Option<&Path>,
     program_data_dir: Option<&Path>,
 ) {
-    if thread_id.is_empty() || !valid_thread_id_regex().is_match(thread_id) {
+    if !is_safe_thread_id(thread_id) {
         return;
     }
 
     let data_root = session_base_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(get_app_data_dir);
-    let session_dir = data_root.join("sessions").join(thread_id);
-    if session_dir.exists() {
-        let _ = fs::remove_dir_all(&session_dir);
-    }
+    remove_child_dir_strict(&data_root.join("sessions"), thread_id);
 
     let pd_root = program_data_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(get_program_data_dir);
-    let t3_dir = pd_root.join("staging").join(thread_id);
-    if t3_dir.exists() {
-        let _ = fs::remove_dir_all(&t3_dir);
-    }
+    remove_child_dir_strict(&pd_root.join("staging"), thread_id);
 }
 
 fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
