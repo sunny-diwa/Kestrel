@@ -1183,18 +1183,17 @@ pub async fn node_rollback_info_collector(
             Err(_) => (false, String::new()),
         }
     } else {
+        let escaped_t3 = t3_dir.to_string_lossy().replace('\'', "''");
+        let escaped_sdir = session_dir.to_string_lossy().replace('\'', "''");
         let script = match state.rollback_tier.as_str() {
             "servicing_reboot" => format!(
-                "$stage = '{}'; New-Item -ItemType Directory -Force -Path $stage | Out-Null; Write-Output 'PreRepairSnapshot Tier3 staging ready'",
-                t3_dir.display()
+                "$stage = '{escaped_t3}'; New-Item -ItemType Directory -Force -Path $stage | Out-Null; Write-Output 'PreRepairSnapshot Tier3 staging ready'"
             ),
             "network_watchdog" => format!(
-                "$snap = '{}\\staged_backup'; New-Item -ItemType Directory -Force -Path $snap | Out-Null; Get-Service | Select-Object Name, Status, StartType | ConvertTo-Json | Out-File \"$snap\\services.json\"",
-                session_dir.display()
+                "$snap = '{escaped_sdir}\\staged_backup'; New-Item -ItemType Directory -Force -Path $snap | Out-Null; Get-Service | Select-Object Name, Status, StartType | ConvertTo-Json | Out-File \"$snap\\services.json\""
             ),
             _ => format!(
-                "$snap = '{}\\staged_backup'; New-Item -ItemType Directory -Force -Path $snap | Out-Null; Get-Service -Name Audiosrv -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType | ConvertTo-Json | Out-File \"$snap\\audiosrv_pre.json\"",
-                session_dir.display()
+                "$snap = '{escaped_sdir}\\staged_backup'; New-Item -ItemType Directory -Force -Path $snap | Out-Null; Get-Service -Name Audiosrv -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType | ConvertTo-Json | Out-File \"$snap\\audiosrv_pre.json\""
             ),
         };
         (true, script)

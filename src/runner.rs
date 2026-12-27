@@ -472,6 +472,7 @@ pub async fn run_phase_with_watchdog(
             .args(&cmd[1..])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .env_clear()
             .envs(&sanitized_env);
         #[cfg(windows)]
@@ -746,7 +747,7 @@ pub fn build_reboot_resume_task_script(
 #[cfg(windows)]
 fn enable_shutdown_privilege() -> bool {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, LUID};
     use windows::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
         TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -776,7 +777,11 @@ fn enable_shutdown_privilege() -> bool {
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        unsafe { AdjustTokenPrivileges(h_token, false, Some(&tp), 0, None, None) }.is_ok()
+        // AdjustTokenPrivileges returns Ok(()) even on ERROR_NOT_ALL_ASSIGNED, so verify GetLastError().
+        unsafe {
+            AdjustTokenPrivileges(h_token, false, Some(&tp), 0, None, None).is_ok()
+                && GetLastError() == ERROR_SUCCESS
+        }
     } else {
         false
     };
