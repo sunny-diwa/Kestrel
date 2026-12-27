@@ -19,6 +19,7 @@ mod platform {
     use super::super::metrics::{
         round2, safe_pct, BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats, GpuStats,
         MemoryStats, NetworkInterfaceStats, NetworkTotals, ProcessSummary, SensorStats,
+        SystemTotals,
     };
     use super::*;
     use std::collections::HashMap;
@@ -47,7 +48,9 @@ mod platform {
     };
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{
+        GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+    };
     use windows::Win32::System::SystemInformation::{
         GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
     };
@@ -439,6 +442,20 @@ mod platform {
             gpus
         }
 
+        fn sample_system_totals(&self) -> SystemTotals {
+            let mut info = PERFORMANCE_INFORMATION::default();
+            info.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+            if unsafe { GetPerformanceInfo(&mut info, info.cb) }.is_ok() {
+                SystemTotals {
+                    process_count: info.ProcessCount,
+                    thread_count: info.ThreadCount,
+                    handle_count: info.HandleCount,
+                }
+            } else {
+                SystemTotals::default()
+            }
+        }
+
         fn sample_top_processes(&self, limit: usize) -> Vec<ProcessSummary> {
             let Ok(snap): Result<HANDLE, _> =
                 (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
@@ -496,6 +513,7 @@ mod platform {
             let (network, network_total) = self.sample_network();
             let battery = self.sample_battery();
             let gpus = self.sample_gpus();
+            let system_totals = self.sample_system_totals();
             let top_processes = if include_processes {
                 self.sample_top_processes(process_limit)
             } else {
@@ -514,6 +532,7 @@ mod platform {
                 battery,
                 gpus,
                 sensors: SensorStats::default(),
+                system_totals,
                 top_processes,
             }
         }
@@ -523,7 +542,7 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::super::metrics::{
-        CpuStats, DiskIoStats, MemoryStats, NetworkTotals, SensorStats,
+        CpuStats, DiskIoStats, MemoryStats, NetworkTotals, SensorStats, SystemTotals,
     };
     use super::*;
 
@@ -558,6 +577,7 @@ mod platform {
                 battery: None,
                 gpus: Vec::new(),
                 sensors: SensorStats::default(),
+                system_totals: SystemTotals::default(),
                 top_processes: Vec::new(),
             }
         }

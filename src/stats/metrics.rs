@@ -144,6 +144,23 @@ pub struct CpuStats {
     pub logical_cores: u32,
 }
 
+/// System-wide kernel object counts (via single `GetPerformanceInfo` syscall on Windows).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SystemTotals {
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+}
+
+/// Static/slow-changing host metadata for the stats overview panel.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostInfo {
+    pub hostname: String,
+    pub os_name: String,
+    pub arch: String,
+    pub logical_cores: u32,
+}
+
 /// Physical RAM and swap/pagefile usage snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MemoryStats {
@@ -246,8 +263,40 @@ pub struct StatsSnapshot {
     pub battery: Option<BatteryStats>,
     pub gpus: Vec<GpuStats>,
     pub sensors: SensorStats,
+    #[serde(default)]
+    pub system_totals: SystemTotals,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_processes: Vec<ProcessSummary>,
+}
+
+/// Format an uptime duration in seconds as a compact human-readable string (e.g. `2d 4h 15m`).
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m {}s", secs % 60)
+    }
+}
+
+/// Collect lightweight host metadata without spawning subprocesses.
+pub fn collect_host_info() -> HostInfo {
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    HostInfo {
+        hostname,
+        os_name: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        logical_cores,
+    }
 }
 
 /// Compact helper rounding floats to 2 decimal places for clean JSON payloads.
