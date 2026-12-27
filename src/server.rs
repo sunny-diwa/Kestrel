@@ -29,7 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use crate::conversation_handler::ConversationHandler;
-use crate::credentials::{delete_api_key, get_api_key, get_masked_key, write_api_key};
+use crate::credentials::{delete_api_key, get_masked_key, write_api_key};
 use crate::db::{get_default_db_path, get_program_data_dir, DatabaseManager};
 use crate::external_llm_manager::ExternalLLMManager;
 use crate::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
@@ -38,7 +38,8 @@ use crate::llama_manager::{
     get_default_models_dir, get_default_runtime_dir, get_default_staging_dir, LlamaManager,
 };
 use crate::llm_factory::{
-    arun_smoke_test, arun_tavily_smoke_test, ChatClient, HttpChatClient, SmokeTestResult,
+    arun_smoke_test, arun_tavily_smoke_test, resolve_api_key, resolve_groq_base_url,
+    resolve_groq_model, ChatClient, HttpChatClient, SmokeTestResult,
 };
 use crate::models_dev_manager::{filter_text_catalog, ModelsDevManager};
 use crate::nodes::RuntimeDependencies;
@@ -1357,25 +1358,39 @@ impl FixAIServer {
     }
 
     pub async fn aconfigure_llm_from_db(&self) -> Result<()> {
-        let Some(mode) = self
+        let mode = self
             .db_manager
             .get_config("execution_mode", None)?
             .filter(|s| !s.is_empty())
-        else {
-            return Ok(());
-        };
-        let model = self
+            .or_else(|| std::env::var("FIXAI_EXECUTION_MODE").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "cloud".to_string());
+        let mut model = self
             .db_manager
             .get_config("selected_model", None)?
             .unwrap_or_default();
-        let provider_id = self
+        let mut provider_id = self
             .db_manager
             .get_config("selected_provider", None)?
             .unwrap_or_default();
-        let base_url = self
+        let mut base_url = self
             .db_manager
             .get_config("external_endpoint_url", None)?
             .unwrap_or_default();
+
+        if mode == "cloud" && provider_id.is_empty() {
+            provider_id = std::env::var("FIXAI_PROVIDER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "groq".to_string());
+        }
+        if mode == "cloud" && provider_id.eq_ignore_ascii_case("groq") {
+            if model.is_empty() {
+                model = resolve_groq_model();
+            }
+            if base_url.is_empty() {
+                base_url = resolve_groq_base_url();
+            }
+        }
 
         if mode == "builtin_offline" {
             let running = self.llama_manager.lock().await.is_running();
@@ -1422,9 +1437,9 @@ impl FixAIServer {
             return Ok(());
         }
         let api_key = if mode == "cloud" && !provider_id.is_empty() {
-            get_api_key(&provider_id).unwrap_or_default()
+            resolve_api_key(&provider_id, "")
         } else if mode == "external_local" {
-            get_api_key("external_local").unwrap_or_default()
+            resolve_api_key("external_local", "")
         } else {
             String::new()
         };

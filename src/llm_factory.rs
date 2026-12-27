@@ -16,7 +16,99 @@ use serde_json::{json, Value};
 
 use crate::credentials::get_api_key;
 use crate::external_llm_manager::normalize_base_url;
-use crate::models_dev_manager::{default_provider_base_url, ModelsDevManager};
+use crate::models_dev_manager::{
+    default_provider_base_url, ModelsDevManager, GROQ_BASE_URL, GROQ_DEFAULT_MODEL,
+};
+
+/// Parse a single `.env` line into `(KEY, VALUE)`, ignoring comments/blanks and stripping quotes.
+pub fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (key, raw_val) = trimmed.split_once('=')?;
+    let k = key.trim();
+    if k.is_empty() {
+        return None;
+    }
+    let mut v = raw_val.trim();
+    if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+        || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+    {
+        v = &v[1..v.len() - 1];
+    }
+    Some((k.to_string(), v.to_string()))
+}
+
+/// Lightweight zero-dependency `.env` loader that never overwrites existing process env vars.
+pub fn load_dotenv_if_present() {
+    let path = std::path::Path::new(".env");
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in contents.lines() {
+        if let Some((k, v)) = parse_dotenv_line(line) {
+            if std::env::var_os(&k).is_none() {
+                std::env::set_var(&k, v);
+            }
+        }
+    }
+}
+
+/// Look up an API key from environment variables as a fallback after Credential Manager.
+pub fn env_api_key_for_provider(provider_id: &str) -> Option<String> {
+    let vars: &[&str] = match provider_id.trim().to_lowercase().as_str() {
+        "groq" => &["GROQ_API_KEY"],
+        "google" | "gemini" => &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "nvidia" => &["NVIDIA_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "deepseek" => &["DEEPSEEK_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "tavily" => &["TAVILY_API_KEY"],
+        _ => &[],
+    };
+    for name in vars {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an API key from explicit override -> Credential Manager -> environment variable.
+pub fn resolve_api_key(provider_id: &str, explicit: &str) -> String {
+    let cleaned = explicit.trim();
+    if !cleaned.is_empty() {
+        return cleaned.to_string();
+    }
+    get_api_key(provider_id)
+        .or_else(|| env_api_key_for_provider(provider_id))
+        .unwrap_or_default()
+}
+
+/// Resolve the configured Groq model (`GROQ_MODEL` env var or `openai/gpt-oss-120b`).
+pub fn resolve_groq_model() -> String {
+    std::env::var("GROQ_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GROQ_DEFAULT_MODEL.to_string())
+}
+
+/// Resolve the configured Groq base URL (`GROQ_BASE_URL` env var or `https://api.groq.com/openai/v1`).
+pub fn resolve_groq_base_url() -> String {
+    std::env::var("GROQ_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GROQ_BASE_URL.to_string())
+}
 
 /// Result of running a 1-token connectivity/auth smoke test.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,10 +191,17 @@ pub fn resolve_cloud_provider_settings(
     let mut pid = provider_id.trim().to_lowercase();
     if pid.is_empty() {
         let lower_model = model_name.to_lowercase();
-        if lower_model.contains("gemini") {
+        if lower_model.contains("gemini") || lower_model.contains("gemma") {
             pid = "google".to_string();
         } else if lower_model.contains("claude") {
             pid = "anthropic".to_string();
+        } else if lower_model.contains("gpt-oss")
+            || lower_model.contains("allam")
+            || lower_model.starts_with("qwen/")
+        {
+            pid = "groq".to_string();
+        } else if lower_model.contains("mistral") || lower_model.contains("codestral") || lower_model.contains("ministral") {
+            pid = "mistral".to_string();
         } else {
             pid = "openai".to_string();
         }
@@ -127,7 +226,8 @@ pub fn resolve_cloud_provider_settings(
     (pid, resolved_url)
 }
 
-fn supports_reasoning(model_name: &str) -> bool {
+/// Return `true` when a cloud model supports reasoning/thinking mode.
+pub fn supports_reasoning(model_name: &str) -> bool {
     let lower = model_name.trim().to_lowercase();
     [
         "o1",
@@ -170,6 +270,17 @@ pub struct HttpChatClient {
 }
 
 impl HttpChatClient {
+    /// Convenience constructor pre-configured for Groq Cloud (`GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL`).
+    pub fn groq(model_name: Option<&str>, api_key: Option<&str>, temperature: f64) -> Result<Self> {
+        let model = model_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(resolve_groq_model);
+        let base_url = resolve_groq_base_url();
+        let key = api_key.unwrap_or("");
+        Self::from_mode("cloud", &model, "groq", key, &base_url, None, temperature)
+    }
+
     pub fn from_mode(
         execution_mode: &str,
         model_name: &str,
@@ -188,13 +299,11 @@ impl HttpChatClient {
             "cloud" => {
                 let (pid, resolved_url) =
                     resolve_cloud_provider_settings(provider_id, model_name, base_url);
-                let resolved_key = if !api_key.trim().is_empty() {
-                    api_key.trim().to_string()
-                } else {
-                    get_api_key(&pid).unwrap_or_default()
-                };
+                let resolved_key = resolve_api_key(&pid, api_key);
                 if resolved_key.is_empty() {
-                    bail!("Missing API key for cloud provider '{pid}'.");
+                    bail!(
+                        "Missing API key for cloud provider '{pid}'. Set it in Credential Manager or .env (e.g. GROQ_API_KEY)."
+                    );
                 }
                 let kind = match pid.as_str() {
                     "google" => ProviderKind::Google,

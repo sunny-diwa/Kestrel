@@ -38,13 +38,42 @@ const NON_TEXT_MODEL_KEYWORDS: &[&str] = &[
     "live-preview",
 ];
 
+pub const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+pub const GROQ_DEFAULT_MODEL: &str = "openai/gpt-oss-120b";
+pub const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
+
+/// Curated Groq models ported from the user's `terminal` project: (id, label, context_window).
+pub const GROQ_MODELS: &[(&str, &str, u32)] = &[
+    (
+        "openai/gpt-oss-120b",
+        "Groq: GPT-OSS 120B (Recommended / Deep Reasoning)",
+        131_072,
+    ),
+    (
+        "openai/gpt-oss-20b",
+        "Groq: GPT-OSS 20B (Ultra Fast)",
+        131_072,
+    ),
+    (
+        "qwen/qwen3.8-27b",
+        "Groq: Qwen 3.8 27B (High Precision)",
+        131_072,
+    ),
+    (
+        "allam-2-7b",
+        "Groq: Allam 2 7B (High Volume / 7K RPD)",
+        32_768,
+    ),
+];
+
 pub fn default_provider_base_url(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "openai" => Some("https://api.openai.com/v1"),
-        "groq" => Some("https://api.groq.com/openai/v1"),
+        "groq" => Some(GROQ_BASE_URL),
         "deepseek" => Some("https://api.deepseek.com"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
         "mistral" => Some("https://api.mistral.ai/v1"),
+        "nvidia" => Some(NVIDIA_BASE_URL),
         _ => None,
     }
 }

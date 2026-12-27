@@ -45,8 +45,8 @@ export function App() {
   const [sessions, setSessions] = useState(() => demoSessions());
   const [settings, setSettings] = useState({
     execution_mode: 'cloud',
-    selected_provider: 'google',
-    selected_model: 'gemini-2.5-flash',
+    selected_provider: 'groq',
+    selected_model: 'openai/gpt-oss-120b',
     web_search_enabled: true,
     offline_tier: 'vram_16gb',
   });

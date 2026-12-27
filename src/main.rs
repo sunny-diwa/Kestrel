@@ -13,6 +13,9 @@ use fixai::db::{get_app_data_dir, get_default_db_path, DatabaseManager};
 use fixai::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
 use fixai::nodes::RuntimeDependencies;
 use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal, WindowsJobObject};
+use fixai::llm_factory::{
+    arun_smoke_test, load_dotenv_if_present, resolve_groq_base_url, resolve_groq_model,
+};
 use fixai::server::FixAIServer;
 use fixai::state::TroubleshooterState;
 use fixai::stats::{
@@ -85,6 +88,10 @@ struct Cli {
     /// Optional webhook URL to forward fired/resolved alarms in --stats-watch mode.
     #[arg(long = "stats-webhook")]
     stats_webhook: Option<String>,
+
+    /// Run a 1-token smoke test against Groq Cloud using GROQ_API_KEY and GROQ_MODEL.
+    #[arg(long = "groq-test")]
+    groq_test: bool,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -238,7 +245,19 @@ async fn run_mock_diagnostic(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    load_dotenv_if_present();
     let cli = Cli::parse();
+
+    if cli.groq_test {
+        let model = resolve_groq_model();
+        let base_url = resolve_groq_base_url();
+        let res = arun_smoke_test("cloud", &model, "groq", "", &base_url, None, 20).await;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        if !res.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     if let Some(ref storage) = cli.storage_dir {
         std::env::set_var("FIXAI_STORAGE_DIR", storage);
