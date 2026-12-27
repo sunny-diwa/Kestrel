@@ -20,3 +20,4 @@ pub mod protocol;
 pub mod runner;
 pub mod server;
 pub mod state;
+pub mod stats;

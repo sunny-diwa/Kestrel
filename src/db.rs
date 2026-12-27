@@ -237,7 +237,27 @@ impl DatabaseManager {
                     state_json TEXT NOT NULL,
                     next_node TEXT,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );",
+                );
+                CREATE TABLE IF NOT EXISTS stats_alarm_rules (
+                    id TEXT PRIMARY KEY,
+                    metric TEXT NOT NULL,
+                    rule_json TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS stats_alarm_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_id TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    threshold REAL NOT NULL,
+                    unit TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    timestamp_unix_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_stats_alarm_events_ts
+                    ON stats_alarm_events(timestamp_unix_ms DESC);",
             )?;
 
             // Migrate legacy `session_id` column to `thread_id` if present
@@ -687,6 +707,122 @@ impl DatabaseManager {
             }
             None => Ok(None),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Stats Alarm Rules & Events
+    // ------------------------------------------------------------------
+
+    pub fn seed_default_alarm_rules_if_empty(&self) -> Result<()> {
+        let count: i64 = {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            conn.query_row("SELECT COUNT(*) FROM stats_alarm_rules;", [], |r| r.get(0))?
+        };
+        if count > 0 {
+            return Ok(());
+        }
+        for rule in crate::stats::alarms::default_alarm_rules() {
+            self.upsert_alarm_rule(&rule)?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_alarm_rule(&self, rule: &crate::stats::alarms::AlarmRule) -> Result<()> {
+        let rule_json = serde_json::to_string(rule)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO stats_alarm_rules (id, metric, rule_json, updated_at)
+             VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+                 metric = excluded.metric,
+                 rule_json = excluded.rule_json,
+                 updated_at = CURRENT_TIMESTAMP;",
+            params![rule.id, rule.metric.as_str(), rule_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_alarm_rules(&self) -> Result<Vec<crate::stats::alarms::AlarmRule>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT rule_json FROM stats_alarm_rules ORDER BY id ASC;")?;
+        let mut rules = Vec::new();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            if let Ok(rule) = serde_json::from_str::<crate::stats::alarms::AlarmRule>(&raw) {
+                rules.push(rule);
+            }
+        }
+        Ok(rules)
+    }
+
+    pub fn delete_alarm_rule(&self, rule_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM stats_alarm_rules WHERE id = ?1;",
+            params![rule_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn record_alarm_event(&self, ev: &crate::stats::alarms::AlarmEvent) -> Result<()> {
+        let severity = serde_json::to_string(&ev.severity)?
+            .trim_matches('"')
+            .to_string();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO stats_alarm_events (
+                rule_id, metric, kind, severity, value, threshold, unit, message, timestamp_unix_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            params![
+                ev.rule_id,
+                ev.metric.as_str(),
+                ev.kind,
+                severity,
+                ev.value,
+                ev.threshold,
+                ev.unit,
+                ev.message,
+                ev.timestamp_unix_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_alarm_events(&self, limit: usize) -> Result<Vec<crate::stats::alarms::AlarmEvent>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, metric, kind, severity, value, threshold, unit, message, timestamp_unix_ms
+             FROM stats_alarm_events
+             ORDER BY timestamp_unix_ms DESC, id DESC
+             LIMIT ?1;",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let metric_str: String = r.get(1)?;
+                let sev_str: String = r.get(3)?;
+                let metric = crate::stats::metrics::MetricKind::parse(&metric_str)
+                    .unwrap_or(crate::stats::metrics::MetricKind::CpuUsagePct);
+                let severity = match sev_str.as_str() {
+                    "critical" => crate::stats::alarms::AlarmSeverity::Critical,
+                    "info" => crate::stats::alarms::AlarmSeverity::Info,
+                    _ => crate::stats::alarms::AlarmSeverity::Warning,
+                };
+                Ok(crate::stats::alarms::AlarmEvent {
+                    rule_id: r.get(0)?,
+                    metric,
+                    kind: r.get(2)?,
+                    severity,
+                    value: r.get(4)?,
+                    threshold: r.get(5)?,
+                    unit: r.get(6)?,
+                    message: r.get(7)?,
+                    timestamp_unix_ms: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // ------------------------------------------------------------------
