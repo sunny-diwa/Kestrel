@@ -81,6 +81,16 @@ pub struct AlarmRule {
     pub label: String,
 }
 
+impl AlarmRule {
+    pub fn display_name_or_label(&self) -> &str {
+        if self.label.trim().is_empty() {
+            self.metric.display_name()
+        } else {
+            self.label.as_str()
+        }
+    }
+}
+
 fn default_sustain() -> u32 {
     3
 }
