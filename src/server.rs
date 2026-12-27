@@ -123,8 +123,6 @@ struct ServerMutableState {
     pending_ws_keys: Vec<String>,
     graph_task: Option<JoinHandle<()>>,
     runtime_deps: RuntimeDependencies,
-    llama_manager: LlamaManager,
-    models_dev_manager: ModelsDevManager,
 }
 
 /// Hosts FixAI's WebSocket IPC server and coordinates `GraphRunner` + `ConversationHandler`.
@@ -149,6 +147,8 @@ pub struct FixAIServer {
     stats_subscribers: Arc<Mutex<HashSet<u64>>>,
     next_client_id: Arc<AtomicU64>,
     state: Arc<AsyncMutex<ServerMutableState>>,
+    llama_manager: Arc<AsyncMutex<LlamaManager>>,
+    models_dev_manager: Arc<AsyncMutex<ModelsDevManager>>,
     runner: Arc<AsyncMutex<Option<GraphRunner>>>,
     pub stats_service: StatsService,
 }
@@ -198,8 +198,6 @@ impl FixAIServer {
             pending_ws_keys: Vec::new(),
             graph_task: None,
             runtime_deps: deps,
-            llama_manager: LlamaManager::default(),
-            models_dev_manager: ModelsDevManager::default(),
         };
 
         let stats_service = StatsService::new(StatsConfig::default(), Some(db_manager.clone()));
@@ -225,6 +223,8 @@ impl FixAIServer {
             stats_subscribers: Arc::new(Mutex::new(HashSet::new())),
             next_client_id: Arc::new(AtomicU64::new(1)),
             state: Arc::new(AsyncMutex::new(state)),
+            llama_manager: Arc::new(AsyncMutex::new(LlamaManager::default())),
+            models_dev_manager: Arc::new(AsyncMutex::new(ModelsDevManager::default())),
             runner: Arc::new(AsyncMutex::new(None)),
             stats_service,
         })
@@ -362,8 +362,8 @@ impl FixAIServer {
 
         if !self.mock_mode {
             {
-                let mut st = self.state.lock().await;
-                st.models_dev_manager.start_background_refresh(None);
+                let mut mgr = self.models_dev_manager.lock().await;
+                mgr.start_background_refresh(None);
             }
             let manifest_mgr = self.offline_manifest_manager.clone();
             tokio::spawn(async move {
@@ -442,9 +442,9 @@ impl FixAIServer {
         self.stats_service.stop().await;
 
         {
+            self.models_dev_manager.lock().await.stop_background_refresh();
+            self.llama_manager.lock().await.stop();
             let mut st = self.state.lock().await;
-            st.models_dev_manager.stop_background_refresh();
-            st.llama_manager.stop();
             if let Some(handle) = st.graph_task.take() {
                 handle.abort();
             }
@@ -1319,7 +1319,7 @@ impl FixAIServer {
             })
             .unwrap_or((8192, None));
 
-        let mut st = self.state.lock().await;
+        let mut llama = self.llama_manager.lock().await;
         let model_path = model_path_override
             .map(PathBuf::from)
             .or_else(|| {
@@ -1330,7 +1330,7 @@ impl FixAIServer {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             })
-            .unwrap_or_else(|| st.llama_manager.models_dir.join("active_model.gguf"));
+            .unwrap_or_else(|| llama.models_dir.join("active_model.gguf"));
         let expected_sha = expected_sha_override
             .map(|s| s.to_string())
             .or_else(|| {
@@ -1341,7 +1341,7 @@ impl FixAIServer {
             });
         let preferred = preferred_backend_override.unwrap_or(&hw.preferred_backend);
 
-        st.llama_manager
+        llama
             .start_with_fallback(
                 &model_path,
                 preferred,
@@ -1378,10 +1378,7 @@ impl FixAIServer {
             .unwrap_or_default();
 
         if mode == "builtin_offline" {
-            let running = {
-                let mut st = self.state.lock().await;
-                st.llama_manager.is_running()
-            };
+            let running = self.llama_manager.lock().await.is_running();
             if !running {
                 let launch = self.start_offline_llama_from_db(None, None, None).await;
                 if !launch.ok {
@@ -1398,9 +1395,10 @@ impl FixAIServer {
                     return Ok(());
                 }
             }
-            let mut st = self.state.lock().await;
-            let port = st.llama_manager.port;
-            let api_key = st.llama_manager.api_key.clone().unwrap_or_default();
+            let (port, api_key) = {
+                let llama = self.llama_manager.lock().await;
+                (llama.port, llama.api_key.clone().unwrap_or_default())
+            };
             let resolved_model = if model.is_empty() {
                 "active_model.gguf".to_string()
             } else {
@@ -1415,6 +1413,7 @@ impl FixAIServer {
                 port,
                 0.0,
             )?);
+            let mut st = self.state.lock().await;
             st.runtime_deps.llm = Some(client);
             return Ok(());
         }
@@ -1931,10 +1930,10 @@ impl FixAIServer {
             }
             CLIENT_EVENT_CATALOG_FETCH => {
                 let (load_res, providers, filtered_catalog) = {
-                    let st = self.state.lock().await;
-                    let r = st.models_dev_manager.aget_catalog(false).await?;
+                    let mgr = self.models_dev_manager.lock().await;
+                    let r = mgr.aget_catalog(false).await?;
                     let filtered_raw = filter_text_catalog(&r.catalog);
-                    let provs = st.models_dev_manager.list_providers(&filtered_raw, true);
+                    let provs = mgr.list_providers(&filtered_raw, true);
                     let mut cat_map = Map::new();
                     for p in &provs {
                         if let Some(pid) = p.get("id").and_then(|v| v.as_str()) {
@@ -1963,10 +1962,7 @@ impl FixAIServer {
                 let mut api_key = parsed.api_key.clone();
                 let model_name = parsed.model.clone();
                 if parsed.mode == "builtin_offline" && port.is_none() {
-                    let running = {
-                        let mut st = self.state.lock().await;
-                        st.llama_manager.is_running()
-                    };
+                    let running = self.llama_manager.lock().await.is_running();
                     if !running {
                         let launch = self.start_offline_llama_from_db(None, None, None).await;
                         if !launch.ok {
@@ -1979,9 +1975,9 @@ impl FixAIServer {
                             return;
                         }
                     }
-                    let st = self.state.lock().await;
-                    port = st.llama_manager.port;
-                    api_key = st.llama_manager.api_key.clone().unwrap_or_default();
+                    let llama = self.llama_manager.lock().await;
+                    port = llama.port;
+                    api_key = llama.api_key.clone().unwrap_or_default();
                 }
                 let mut result = arun_smoke_test(
                     &parsed.mode,
@@ -2755,9 +2751,8 @@ impl FixAIServer {
                 } else {
                     fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0)
                 };
-                let mut st = self.state.lock().await;
-                match st
-                    .llama_manager
+                let mut llama = self.llama_manager.lock().await;
+                match llama
                     .safe_replace_model(
                         &staged_path,
                         &active_path,
@@ -2784,7 +2779,7 @@ impl FixAIServer {
                                 .set_config("offline_model_sha256", &expected_sha);
                             let _ = self.db_manager.set_config("selected_model", model_name);
                         }
-                        drop(st);
+                        drop(llama);
                         if launch.ok && !self.mock_mode {
                             let _ = self.aconfigure_llm_from_db().await;
                         }
