@@ -464,7 +464,8 @@ impl FixAIServer {
     }
 
     async fn handle_connection(self: Arc<Self>, stream: TcpStream) -> Result<()> {
-        let expected_auth = format!("Bearer {}", self.token);
+        let expected_token = self.token.clone();
+        let expected_auth = format!("Bearer {expected_token}");
         let ws_stream = accept_hdr_async(stream, move |req: &Request, resp: Response| {
             let auth_header = req
                 .headers()
@@ -472,8 +473,17 @@ impl FixAIServer {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .trim();
-            let valid: bool = auth_header.as_bytes().ct_eq(expected_auth.as_bytes()).into();
-            if !valid {
+            let header_valid: bool = auth_header.as_bytes().ct_eq(expected_auth.as_bytes()).into();
+            let query_token = req
+                .uri()
+                .query()
+                .and_then(|q| {
+                    q.split('&')
+                        .find_map(|pair| pair.strip_prefix("token="))
+                })
+                .unwrap_or("");
+            let query_valid: bool = query_token.as_bytes().ct_eq(expected_token.as_bytes()).into();
+            if !(header_valid || query_valid) {
                 let mut err: ErrorResponse = Response::new(Some("Unauthorized\n".to_string()));
                 *err.status_mut() = StatusCode::UNAUTHORIZED;
                 return Err(err);
