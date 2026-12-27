@@ -60,6 +60,23 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
 **Server → Client:**
 - `stats_update`, `stats_history_data`, `stats_summary_data`, `stats_export_data`, `stats_diagnostics_context_data`, `stats_alarms_data`, `stats_alarm_triggered`, `stats_alarm_resolved`, `stats_alarm_history`.
 
+## Lightweight React Web UI (`web/`)
+
+A minimal React 19 + Vite web dashboard (`2.1 kB` CSS + `81.5 kB` JS gzipped; zero chart/UI-kit bloat) covering **every** FixAI & Windows Stats feature:
+
+- **System Stats** — Host summary strip, kernel totals (`processes`/`threads`/`handles`), 12 live inline SVG sparkline cards with `min`/`avg`/`p95`/trend badges and alarm threshold overlays, storage drive bars, network interfaces & GPU VRAM, opt-in top processes, and JSON/CSV export.
+- **Alarms & Rules** — Manage all per-metric alarm rules (`above`/`below`, hysteresis, sustain samples, cooldown, severity, pill toggle, add/delete/reset defaults) plus live event history.
+- **Diagnostics Workbench** — Chat & steering console, live stats diagnostic context bridge, evidence cards, and hypotheses/remediation script viewers.
+- **Sessions** — Browse, open, and delete saved sessions.
+- **Settings** — Connect directly to `ws://127.0.0.1:<port>?token=<token>` (constant-time query token auth supported in `src/server.rs`), switch themes (`Black OLED`, `Grey`, `Light`), or toggle **Live Demo Mode** to preview everything without running the backend.
+
+```sh
+cd web
+npm install
+npm run dev      # http://localhost:5173
+npm run build    # production bundle in web/dist/
+```
+
 ## Bundled Config (`config/`)
 
 - `models.dev.fallback.json`
