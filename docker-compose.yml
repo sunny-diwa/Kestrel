@@ -1,0 +1,28 @@
+services:
+  fixai-test:
+    build:
+      context: .
+      target: test
+    environment:
+      - FIXAI_STORAGE_DIR=/tmp/fixai-test
+
+  fixai-server:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - fixai-data:/data
+    command: ["--server", "--port", "8765"]
+
+  fixai-mock:
+    build:
+      context: .
+      target: runtime
+    environment:
+      - FIXAI_STORAGE_DIR=/tmp/fixai-mock
+    command: ["--dev", "--mock-issue", "No sound from speakers"]
+
+volumes:
+  fixai-data:
