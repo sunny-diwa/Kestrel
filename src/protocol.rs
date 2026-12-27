@@ -75,6 +75,14 @@ pub const CLIENT_EVENT_LOAD_SESSION: &str = "load_session";
 pub const CLIENT_EVENT_DELETE_SESSION: &str = "delete_session";
 pub const CLIENT_EVENT_SYNC_SESSION_STATE: &str = "sync_session_state";
 pub const CLIENT_EVENT_CLOSE_CHECK: &str = "close_check";
+pub const CLIENT_EVENT_STATS_SUBSCRIBE: &str = "stats_subscribe";
+pub const CLIENT_EVENT_STATS_UNSUBSCRIBE: &str = "stats_unsubscribe";
+pub const CLIENT_EVENT_STATS_SNAPSHOT: &str = "stats_snapshot";
+pub const CLIENT_EVENT_STATS_HISTORY: &str = "stats_history";
+pub const CLIENT_EVENT_STATS_GET_ALARMS: &str = "stats_get_alarms";
+pub const CLIENT_EVENT_STATS_SET_ALARM: &str = "stats_set_alarm";
+pub const CLIENT_EVENT_STATS_DELETE_ALARM: &str = "stats_delete_alarm";
+pub const CLIENT_EVENT_STATS_GET_ALARM_HISTORY: &str = "stats_get_alarm_history";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartPayload {
@@ -209,6 +217,27 @@ pub struct SyncSessionStatePayload {
     pub thread_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StatsSnapshotPayload {
+    #[serde(default)]
+    pub include_processes: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StatsDeleteAlarmPayload {
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StatsAlarmHistoryPayload {
+    #[serde(default = "default_alarm_history_limit")]
+    pub limit: usize,
+}
+
+fn default_alarm_history_limit() -> usize {
+    50
+}
+
 // ---------------------------------------------------------------------------
 // Server -> Client Event Names
 // ---------------------------------------------------------------------------
@@ -238,6 +267,12 @@ pub const SERVER_EVENT_OFFLINE_DOWNLOAD_PROGRESS: &str = "offline_download_progr
 pub const SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT: &str = "offline_download_result";
 pub const SERVER_EVENT_OFFLINE_MODEL_UPDATE_STATUS: &str = "offline_model_update_status";
 pub const SERVER_EVENT_EXTERNAL_SERVERS: &str = "external_servers";
+pub const SERVER_EVENT_STATS_UPDATE: &str = "stats_update";
+pub const SERVER_EVENT_STATS_HISTORY_DATA: &str = "stats_history_data";
+pub const SERVER_EVENT_STATS_ALARMS_DATA: &str = "stats_alarms_data";
+pub const SERVER_EVENT_STATS_ALARM_TRIGGERED: &str = "stats_alarm_triggered";
+pub const SERVER_EVENT_STATS_ALARM_RESOLVED: &str = "stats_alarm_resolved";
+pub const SERVER_EVENT_STATS_ALARM_HISTORY: &str = "stats_alarm_history";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {

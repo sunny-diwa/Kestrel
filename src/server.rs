@@ -3,7 +3,7 @@
 //! Wire-compatible with the Electron shell (`iteration_2/electron/`) via `.ipc_secret`,
 //! constant-time Bearer token authentication, and monotonic `WSEnvelope` sequence numbers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -60,7 +60,10 @@ use crate::protocol::{
     CLIENT_EVENT_RECONCILE_SESSION, CLIENT_EVENT_RESUME_WITHOUT_CHANGES,
     CLIENT_EVENT_RESUME_WITH_CHANGES, CLIENT_EVENT_SAVE_ONBOARDING_CONFIG,
     CLIENT_EVENT_SAVE_WEB_SEARCH_SETTINGS, CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN,
-    CLIENT_EVENT_SMOKE_TEST, CLIENT_EVENT_START, CLIENT_EVENT_STOP,
+    CLIENT_EVENT_SMOKE_TEST, CLIENT_EVENT_START, CLIENT_EVENT_STATS_DELETE_ALARM,
+    CLIENT_EVENT_STATS_GET_ALARMS, CLIENT_EVENT_STATS_GET_ALARM_HISTORY,
+    CLIENT_EVENT_STATS_HISTORY, CLIENT_EVENT_STATS_SET_ALARM, CLIENT_EVENT_STATS_SNAPSHOT,
+    CLIENT_EVENT_STATS_SUBSCRIBE, CLIENT_EVENT_STATS_UNSUBSCRIBE, CLIENT_EVENT_STOP,
     CLIENT_EVENT_SYNC_SESSION_STATE, CLIENT_EVENT_UPGRADE_OFFLINE_MODEL,
     CLIENT_EVENT_USER_MESSAGE, CLIENT_EVENT_YES_REPLY, SERVER_EVENT_AGENT_QUESTION,
     SERVER_EVENT_CATALOG_DATA, SERVER_EVENT_CHAT_REPLY, SERVER_EVENT_CLOSE_STATUS,
@@ -71,8 +74,11 @@ use crate::protocol::{
     SERVER_EVENT_PAUSED, SERVER_EVENT_REBOOT_REQUIRED, SERVER_EVENT_RESUMED,
     SERVER_EVENT_SESSIONS_LIST, SERVER_EVENT_SESSION_END, SERVER_EVENT_SESSION_STATE_SYNC,
     SERVER_EVENT_SETTINGS_DATA, SERVER_EVENT_SMOKE_TEST_RESULT, SERVER_EVENT_SOLUTION_UPDATE,
-    SERVER_EVENT_STATUS_CHANGE,
+    SERVER_EVENT_STATS_ALARMS_DATA, SERVER_EVENT_STATS_ALARM_HISTORY,
+    SERVER_EVENT_STATS_ALARM_RESOLVED, SERVER_EVENT_STATS_ALARM_TRIGGERED,
+    SERVER_EVENT_STATS_HISTORY_DATA, SERVER_EVENT_STATS_UPDATE, SERVER_EVENT_STATUS_CHANGE,
 };
+use crate::stats::{AlarmRule, StatsConfig, StatsEventCallback, StatsService};
 use crate::runner::{
     build_powershell_command, get_session_dir, initiate_reboot_handshake, resolve_app_executable,
     restrict_administrators_acl, run_phase_with_watchdog, unregister_reboot_task,
@@ -134,9 +140,11 @@ pub struct FixAIServer {
     pub shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     seq_counter: Arc<SequenceCounter>,
     clients: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>>,
+    stats_subscribers: Arc<Mutex<HashSet<u64>>>,
     next_client_id: Arc<AtomicU64>,
     state: Arc<AsyncMutex<ServerMutableState>>,
     runner: Arc<AsyncMutex<Option<GraphRunner>>>,
+    pub stats_service: StatsService,
 }
 
 impl FixAIServer {
@@ -206,9 +214,11 @@ impl FixAIServer {
             shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seq_counter: Arc::new(SequenceCounter::new(0)),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            stats_subscribers: Arc::new(Mutex::new(HashSet::new())),
             next_client_id: Arc::new(AtomicU64::new(1)),
             state: Arc::new(AsyncMutex::new(state)),
             runner: Arc::new(AsyncMutex::new(None)),
+            stats_service: StatsService::new(StatsConfig::default(), Some(db_manager)),
         })
     }
 
@@ -354,6 +364,40 @@ impl FixAIServer {
             let _ = self.aconfigure_llm_from_db().await;
         }
 
+        let srv_stats_weak = Arc::downgrade(self);
+        let stats_cb: StatsEventCallback = Arc::new(move |snapshot, events| {
+            let weak = srv_stats_weak.clone();
+            Box::pin(async move {
+                let Some(srv) = weak.upgrade() else {
+                    return;
+                };
+                let subs: Vec<u64> = {
+                    let g = srv.stats_subscribers.lock().expect("stats_subscribers lock");
+                    g.iter().copied().collect()
+                };
+                if !subs.is_empty() {
+                    if let Ok(snap_val) = serde_json::to_value(&snapshot) {
+                        for cid in subs {
+                            srv.send_to(SERVER_EVENT_STATS_UPDATE, snap_val.clone(), None, Some(cid));
+                        }
+                    }
+                }
+                for ev in events {
+                    let event_name = if ev.kind == "resolved" {
+                        SERVER_EVENT_STATS_ALARM_RESOLVED
+                    } else {
+                        SERVER_EVENT_STATS_ALARM_TRIGGERED
+                    };
+                    if let Ok(ev_val) = serde_json::to_value(&ev) {
+                        srv.send_to(event_name, ev_val, None, None);
+                    }
+                }
+            })
+        });
+        if !self.mock_mode {
+            self.stats_service.start(Some(stats_cb)).await;
+        }
+
         let server_arc = Arc::clone(self);
         let accept_handle = tokio::spawn(async move {
             loop {
@@ -380,6 +424,7 @@ impl FixAIServer {
     pub async fn stop(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
+        self.stats_service.stop().await;
 
         {
             let mut st = self.state.lock().await;
@@ -390,6 +435,10 @@ impl FixAIServer {
             }
         }
 
+        {
+            let mut subs = self.stats_subscribers.lock().expect("stats_subscribers lock");
+            subs.clear();
+        }
         {
             let mut clients = self.clients.lock().expect("clients mutex poisoned");
             clients.clear();
@@ -489,6 +538,10 @@ impl FixAIServer {
             }
         }
 
+        {
+            let mut subs = self.stats_subscribers.lock().expect("stats_subscribers lock");
+            subs.remove(&client_id);
+        }
         {
             let mut guard = self.clients.lock().expect("clients mutex poisoned");
             guard.remove(&client_id);
@@ -2213,6 +2266,105 @@ impl FixAIServer {
                         "active_node": active_node,
                         "reason": reason
                     }),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_SUBSCRIBE => {
+                {
+                    let mut subs = self.stats_subscribers.lock().expect("stats_subscribers lock");
+                    subs.insert(client_id);
+                }
+                let (snap, _events) = self.stats_service.snapshot_now(false).await;
+                self.send_to(
+                    SERVER_EVENT_STATS_UPDATE,
+                    serde_json::to_value(&snap)?,
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_UNSUBSCRIBE => {
+                let mut subs = self.stats_subscribers.lock().expect("stats_subscribers lock");
+                subs.remove(&client_id);
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_SNAPSHOT => {
+                let parsed: crate::protocol::StatsSnapshotPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let (snap, events) = self
+                    .stats_service
+                    .snapshot_now(parsed.include_processes)
+                    .await;
+                self.send_to(
+                    SERVER_EVENT_STATS_UPDATE,
+                    serde_json::to_value(&snap)?,
+                    req_id,
+                    Some(client_id),
+                );
+                for ev in events {
+                    let event_name = if ev.kind == "resolved" {
+                        SERVER_EVENT_STATS_ALARM_RESOLVED
+                    } else {
+                        SERVER_EVENT_STATS_ALARM_TRIGGERED
+                    };
+                    self.send_to(event_name, serde_json::to_value(&ev)?, None, None);
+                }
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_HISTORY => {
+                let history = self.stats_service.history().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_HISTORY_DATA,
+                    json!({"samples": history}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_GET_ALARMS => {
+                let statuses = self.stats_service.list_alarm_statuses().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARMS_DATA,
+                    json!({"alarms": statuses}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_SET_ALARM => {
+                let rule: AlarmRule = serde_json::from_value(payload)?;
+                self.stats_service.upsert_alarm_rule(rule).await?;
+                let statuses = self.stats_service.list_alarm_statuses().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARMS_DATA,
+                    json!({"alarms": statuses}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_DELETE_ALARM => {
+                let parsed: crate::protocol::StatsDeleteAlarmPayload =
+                    serde_json::from_value(payload)?;
+                let deleted = self.stats_service.delete_alarm_rule(&parsed.rule_id).await?;
+                let statuses = self.stats_service.list_alarm_statuses().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARMS_DATA,
+                    json!({"deleted": deleted, "alarms": statuses}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_GET_ALARM_HISTORY => {
+                let parsed: crate::protocol::StatsAlarmHistoryPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let events = self.stats_service.list_alarm_events(parsed.limit);
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARM_HISTORY,
+                    json!({"events": events}),
                     req_id,
                     Some(client_id),
                 );

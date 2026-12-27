@@ -15,6 +15,7 @@ use fixai::nodes::RuntimeDependencies;
 use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal, WindowsJobObject};
 use fixai::server::FixAIServer;
 use fixai::state::TroubleshooterState;
+use fixai::stats::{StatsConfig, StatsService};
 
 #[derive(Parser, Debug)]
 #[command(name = "fixai", about = "FixAI Rust Diagnostic Engine")]
@@ -54,6 +55,18 @@ struct Cli {
     /// Optional storage root override (equivalent to FIXAI_STORAGE_DIR).
     #[arg(long = "storage-dir")]
     storage_dir: Option<PathBuf>,
+
+    /// Print a single JSON snapshot of Windows system stats and exit.
+    #[arg(long = "stats-once")]
+    stats_once: bool,
+
+    /// Stream lightweight Windows system stats & alarm alerts every N seconds.
+    #[arg(long = "stats-watch")]
+    stats_watch: Option<u64>,
+
+    /// Include top processes by memory when printing stats snapshots.
+    #[arg(long = "stats-procs")]
+    stats_procs: bool,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -243,6 +256,42 @@ async fn main() -> Result<()> {
     }
 
     let db_mgr = DatabaseManager::new(Some(db_path.clone()))?;
+    if cli.stats_once {
+        let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
+        // Prime CPU/network/disk delta counters with a short pause for accurate rates.
+        let _ = stats_svc.snapshot_now(false).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let (snap, events) = stats_svc.snapshot_now(cli.stats_procs).await;
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        for ev in events {
+            eprintln!("{}", ev.message);
+        }
+        return Ok(());
+    }
+
+    if let Some(secs) = cli.stats_watch {
+        let cfg = StatsConfig {
+            interval: Duration::from_secs(secs.max(1)),
+            include_processes_on_tick: cli.stats_procs,
+            ..Default::default()
+        };
+        let stats_svc = StatsService::new(cfg, Some(db_mgr));
+        let cb: fixai::stats::StatsEventCallback = Arc::new(|snap, events| {
+            Box::pin(async move {
+                if let Ok(line) = serde_json::to_string(&snap) {
+                    println!("{line}");
+                }
+                for ev in events {
+                    eprintln!("{}", ev.message);
+                }
+            })
+        });
+        stats_svc.start(Some(cb)).await;
+        tokio::signal::ctrl_c().await?;
+        stats_svc.stop().await;
+        return Ok(());
+    }
+
     if cli.resume_session.is_some() {
         unregister_reboot_task(false);
     }
