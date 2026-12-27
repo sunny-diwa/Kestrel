@@ -158,18 +158,19 @@ mod platform {
             let total = status.ullTotalPhys;
             let avail = status.ullAvailPhys;
             let used = total.saturating_sub(avail);
-            let page_total = status.ullTotalPageFile.saturating_sub(total);
-            let page_avail = status.ullAvailPageFile.saturating_sub(avail);
-            let page_used = page_total.saturating_sub(page_avail);
+            // GlobalMemoryStatusEx reports system commit limit/availability (RAM + pagefile),
+            // not isolated free pagefile bytes. Report commit charge accurately.
+            let commit_total = status.ullTotalPageFile;
+            let commit_used = commit_total.saturating_sub(status.ullAvailPageFile);
 
             MemoryStats {
                 total_bytes: total,
                 used_bytes: used,
                 available_bytes: avail,
                 usage_pct: safe_pct(used, total),
-                swap_total_bytes: page_total,
-                swap_used_bytes: page_used,
-                swap_usage_pct: safe_pct(page_used, page_total),
+                swap_total_bytes: commit_total,
+                swap_used_bytes: commit_used,
+                swap_usage_pct: safe_pct(commit_used, commit_total),
             }
         }
 
@@ -214,50 +215,59 @@ mod platform {
         }
 
         fn sample_disk_io(&mut self) -> DiskIoStats {
-            // Query PhysicalDrive0 via IOCTL_DISK_PERFORMANCE (first two i64 fields are BytesRead, BytesWritten).
-            let path = to_wide(r"\\.\PhysicalDrive0");
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(path.as_ptr()),
-                    0, // zero access allows querying geometry/performance counters without admin
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    None,
-                    OPEN_EXISTING,
-                    Default::default(),
-                    None,
-                )
-            };
-            let Ok(h) = handle else {
-                return DiskIoStats::default();
-            };
-            if h == INVALID_HANDLE_VALUE {
-                return DiskIoStats::default();
+            // Aggregate IOCTL_DISK_PERFORMANCE across PhysicalDrive0..15 (first two i64 fields are BytesRead, BytesWritten).
+            let mut read_total = 0u64;
+            let mut write_total = 0u64;
+            let mut any_drive = false;
+
+            for drive_idx in 0..16u32 {
+                let path = to_wide(&format!(r"\\.\PhysicalDrive{drive_idx}"));
+                let handle = unsafe {
+                    CreateFileW(
+                        PCWSTR(path.as_ptr()),
+                        0, // zero access allows querying geometry/performance counters without admin
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        None,
+                        OPEN_EXISTING,
+                        Default::default(),
+                        None,
+                    )
+                };
+                let Ok(h) = handle else {
+                    continue;
+                };
+                if h == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+
+                let mut buf = [0u64; 16];
+                let mut bytes_returned = 0u32;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        h,
+                        IOCTL_DISK_PERFORMANCE,
+                        None,
+                        0,
+                        Some(buf.as_mut_ptr() as *mut c_void),
+                        (buf.len() * std::mem::size_of::<u64>()) as u32,
+                        Some(&mut bytes_returned),
+                        None,
+                    )
+                }
+                .is_ok();
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                if ok && bytes_returned >= 16 {
+                    any_drive = true;
+                    read_total = read_total.saturating_add(buf[0]);
+                    write_total = write_total.saturating_add(buf[1]);
+                }
             }
 
-            let mut buf = [0u64; 16];
-            let mut bytes_returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    h,
-                    IOCTL_DISK_PERFORMANCE,
-                    None,
-                    0,
-                    Some(buf.as_mut_ptr() as *mut c_void),
-                    (buf.len() * std::mem::size_of::<u64>()) as u32,
-                    Some(&mut bytes_returned),
-                    None,
-                )
-            }
-            .is_ok();
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            if !ok || bytes_returned < 16 {
+            if !any_drive {
                 return DiskIoStats::default();
             }
-
-            let read_total = buf[0];
-            let write_total = buf[1];
             let now = Instant::now();
             let (read_bps, write_bps) = if let Some((prev_r, prev_w, prev_ts)) = self.last_disk_io {
                 let dt = now.duration_since(prev_ts).as_secs_f64();
