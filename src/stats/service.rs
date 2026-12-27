@@ -11,7 +11,10 @@ use tokio::task::JoinHandle;
 use crate::db::DatabaseManager;
 
 use super::alarms::{default_alarm_rules, AlarmEngine, AlarmEvent, AlarmRule, AlarmRuleStatus};
-use super::metrics::StatsSnapshot;
+use super::analytics::{RollingAnalytics, StatsSummary};
+use super::export::{build_diagnostic_context, export_history_csv, export_history_json};
+use super::metrics::{collect_host_info, HostInfo, StatsSnapshot};
+use super::notifications::{AlarmDispatcher, AlarmSink};
 use super::windows::WindowsStatsCollector;
 
 /// Configuration for the background stats collector.
@@ -46,9 +49,11 @@ pub type StatsEventCallback = Arc<
 struct StatsInner {
     collector: WindowsStatsCollector,
     engine: AlarmEngine,
+    analytics: RollingAnalytics,
     history: VecDeque<StatsSnapshot>,
     latest: Option<StatsSnapshot>,
     history_capacity: usize,
+    host_info: HostInfo,
 }
 
 /// Shared handle controlling background telemetry sampling and per-metric alarms.
@@ -57,6 +62,7 @@ pub struct StatsService {
     pub config: StatsConfig,
     pub db_manager: Option<DatabaseManager>,
     inner: Arc<Mutex<StatsInner>>,
+    dispatcher: Arc<Mutex<AlarmDispatcher>>,
     stop_notify: Arc<Notify>,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -73,21 +79,30 @@ impl StatsService {
             default_alarm_rules()
         };
 
+        let cap = config.history_capacity.max(1);
         let inner = StatsInner {
             collector: WindowsStatsCollector::new(),
             engine: AlarmEngine::new(rules),
-            history: VecDeque::with_capacity(config.history_capacity.min(128)),
+            analytics: RollingAnalytics::new(cap),
+            history: VecDeque::with_capacity(cap.min(128)),
             latest: None,
-            history_capacity: config.history_capacity.max(1),
+            history_capacity: cap,
+            host_info: collect_host_info(),
         };
 
         Self {
             config,
             db_manager,
             inner: Arc::new(Mutex::new(inner)),
+            dispatcher: Arc::new(Mutex::new(AlarmDispatcher::new())),
             stop_notify: Arc::new(Notify::new()),
             task: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Register an alarm notification sink (tracing, JSONL file, webhook, Windows toast).
+    pub async fn add_alarm_sink(&self, sink: Arc<dyn AlarmSink>) {
+        self.dispatcher.lock().await.add_sink(sink);
     }
 
     /// Start the background polling task (idempotent).
@@ -98,6 +113,7 @@ impl StatsService {
         }
 
         let inner = Arc::clone(&self.inner);
+        let dispatcher = Arc::clone(&self.dispatcher);
         let db = self.db_manager.clone();
         let stop = Arc::clone(&self.stop_notify);
         let interval = self.config.interval.max(Duration::from_millis(250));
@@ -122,6 +138,7 @@ impl StatsService {
                             let mut g = inner.lock().await;
                             let snap = g.collector.collect(include_procs, proc_limit);
                             let evs = g.engine.evaluate(&snap);
+                            g.analytics.record(&snap);
                             if g.history.len() >= g.history_capacity {
                                 g.history.pop_front();
                             }
@@ -134,6 +151,11 @@ impl StatsService {
                             for ev in &events {
                                 let _ = db_mgr.record_alarm_event(ev);
                             }
+                        }
+
+                        if !events.is_empty() {
+                            let disp = dispatcher.lock().await.clone();
+                            disp.dispatch(&events).await;
                         }
 
                         if let Some(ref cb) = on_event {
@@ -161,6 +183,11 @@ impl StatsService {
                 .collector
                 .collect(include_processes, self.config.process_limit);
             let evs = g.engine.evaluate(&s);
+            g.analytics.record(&s);
+            if g.history.len() >= g.history_capacity {
+                g.history.pop_front();
+            }
+            g.history.push_back(s.clone());
             g.latest = Some(s.clone());
             (s, evs)
         };
@@ -168,6 +195,10 @@ impl StatsService {
             for ev in &events {
                 let _ = db.record_alarm_event(ev);
             }
+        }
+        if !events.is_empty() {
+            let disp = self.dispatcher.lock().await.clone();
+            disp.dispatch(&events).await;
         }
         (snap, events)
     }
@@ -204,5 +235,59 @@ impl StatsService {
             .as_ref()
             .and_then(|db| db.list_alarm_events(limit).ok())
             .unwrap_or_default()
+    }
+
+    pub async fn set_alarm_enabled(&self, rule_id: &str, enabled: bool) -> anyhow::Result<bool> {
+        let updated_rule = {
+            let mut g = self.inner.lock().await;
+            if let Some(mut rule) = g.engine.get_rule(rule_id).cloned() {
+                rule.enabled = enabled;
+                g.engine.upsert_rule(rule.clone());
+                Some(rule)
+            } else {
+                None
+            }
+        };
+        if let Some(rule) = updated_rule {
+            if let Some(ref db) = self.db_manager {
+                db.upsert_alarm_rule(&rule)?;
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub async fn reset_default_alarms(&self) -> anyhow::Result<()> {
+        if let Some(ref db) = self.db_manager {
+            db.reset_default_alarm_rules()?;
+        }
+        let mut g = self.inner.lock().await;
+        g.engine = AlarmEngine::with_defaults();
+        Ok(())
+    }
+
+    pub async fn summary(&self) -> StatsSummary {
+        let g = self.inner.lock().await;
+        let alarms = g.engine.list_statuses();
+        g.analytics
+            .build_summary(g.host_info.clone(), g.latest.as_ref(), &alarms)
+    }
+
+    pub async fn diagnostic_context(&self) -> serde_json::Value {
+        let g = self.inner.lock().await;
+        let alarms = g.engine.list_statuses();
+        let summary = g
+            .analytics
+            .build_summary(g.host_info.clone(), g.latest.as_ref(), &alarms);
+        build_diagnostic_context(&summary, &alarms)
+    }
+
+    pub async fn export_history(&self, format: &str) -> anyhow::Result<String> {
+        let samples: Vec<StatsSnapshot> = self.inner.lock().await.history.iter().cloned().collect();
+        match format.trim().to_lowercase().as_str() {
+            "csv" => Ok(export_history_csv(&samples)),
+            _ => export_history_json(&samples),
+        }
     }
 }

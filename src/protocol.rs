@@ -83,6 +83,11 @@ pub const CLIENT_EVENT_STATS_GET_ALARMS: &str = "stats_get_alarms";
 pub const CLIENT_EVENT_STATS_SET_ALARM: &str = "stats_set_alarm";
 pub const CLIENT_EVENT_STATS_DELETE_ALARM: &str = "stats_delete_alarm";
 pub const CLIENT_EVENT_STATS_GET_ALARM_HISTORY: &str = "stats_get_alarm_history";
+pub const CLIENT_EVENT_STATS_SUMMARY: &str = "stats_summary";
+pub const CLIENT_EVENT_STATS_EXPORT: &str = "stats_export";
+pub const CLIENT_EVENT_STATS_SET_ALARM_ENABLED: &str = "stats_set_alarm_enabled";
+pub const CLIENT_EVENT_STATS_RESET_ALARMS: &str = "stats_reset_alarms";
+pub const CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT: &str = "stats_diagnostics_context";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartPayload {
@@ -238,6 +243,22 @@ fn default_alarm_history_limit() -> usize {
     50
 }
 
+fn default_export_format() -> String {
+    "json".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StatsExportPayload {
+    #[serde(default = "default_export_format")]
+    pub format: String, // "json" | "csv"
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StatsSetAlarmEnabledPayload {
+    pub rule_id: String,
+    pub enabled: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Server -> Client Event Names
 // ---------------------------------------------------------------------------
@@ -273,6 +294,9 @@ pub const SERVER_EVENT_STATS_ALARMS_DATA: &str = "stats_alarms_data";
 pub const SERVER_EVENT_STATS_ALARM_TRIGGERED: &str = "stats_alarm_triggered";
 pub const SERVER_EVENT_STATS_ALARM_RESOLVED: &str = "stats_alarm_resolved";
 pub const SERVER_EVENT_STATS_ALARM_HISTORY: &str = "stats_alarm_history";
+pub const SERVER_EVENT_STATS_SUMMARY_DATA: &str = "stats_summary_data";
+pub const SERVER_EVENT_STATS_EXPORT_DATA: &str = "stats_export_data";
+pub const SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA: &str = "stats_diagnostics_context_data";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {

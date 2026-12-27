@@ -766,6 +766,17 @@ impl DatabaseManager {
         Ok(n > 0)
     }
 
+    pub fn reset_default_alarm_rules(&self) -> Result<()> {
+        {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            conn.execute("DELETE FROM stats_alarm_rules;", [])?;
+        }
+        for rule in crate::stats::alarms::default_alarm_rules() {
+            self.upsert_alarm_rule(&rule)?;
+        }
+        Ok(())
+    }
+
     pub fn record_alarm_event(&self, ev: &crate::stats::alarms::AlarmEvent) -> Result<()> {
         let severity = serde_json::to_string(&ev.severity)?
             .trim_matches('"')

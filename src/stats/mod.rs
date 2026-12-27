@@ -1,7 +1,10 @@
 //! Windows system stats tracking and per-metric alarm subsystem (inspired by `exelban/stats`).
 
 pub mod alarms;
+pub mod analytics;
+pub mod export;
 pub mod metrics;
+pub mod notifications;
 pub mod service;
 pub mod windows;
 
@@ -9,9 +12,16 @@ pub use alarms::{
     default_alarm_rules, AlarmEngine, AlarmEvent, AlarmOperator, AlarmRule, AlarmRuleStatus,
     AlarmSeverity, AlarmState,
 };
+pub use analytics::{MetricSummary, MetricTrend, RollingAnalytics, StatsSummary};
+pub use export::{build_diagnostic_context, export_history_csv, export_history_json};
 pub use metrics::{
-    BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats, GpuStats, MemoryStats, MetricKind,
-    NetworkInterfaceStats, NetworkTotals, ProcessSummary, SensorStats, StatsSnapshot,
+    collect_host_info, format_uptime, BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats,
+    GpuStats, HostInfo, MemoryStats, MetricKind, NetworkInterfaceStats, NetworkTotals,
+    ProcessSummary, SensorStats, StatsSnapshot, SystemTotals,
+};
+pub use notifications::{
+    AlarmDispatcher, AlarmSink, JsonlFileAlarmSink, TracingAlarmSink, WebhookAlarmSink,
+    WindowsToastAlarmSink,
 };
 pub use service::{StatsConfig, StatsEventCallback, StatsService};
 pub use windows::WindowsStatsCollector;

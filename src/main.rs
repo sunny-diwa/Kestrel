@@ -15,7 +15,9 @@ use fixai::nodes::RuntimeDependencies;
 use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal, WindowsJobObject};
 use fixai::server::FixAIServer;
 use fixai::state::TroubleshooterState;
-use fixai::stats::{StatsConfig, StatsService};
+use fixai::stats::{
+    JsonlFileAlarmSink, StatsConfig, StatsService, TracingAlarmSink, WebhookAlarmSink,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "fixai", about = "FixAI Rust Diagnostic Engine")]
@@ -67,6 +69,22 @@ struct Cli {
     /// Include top processes by memory when printing stats snapshots.
     #[arg(long = "stats-procs")]
     stats_procs: bool,
+
+    /// Print rolling analytics summary and active alarm counts.
+    #[arg(long = "stats-summary")]
+    stats_summary: bool,
+
+    /// Export a stats snapshot as `json` or `csv`.
+    #[arg(long = "stats-export")]
+    stats_export: Option<String>,
+
+    /// List all configured per-metric alarm rules and thresholds.
+    #[arg(long = "stats-alarms-list")]
+    stats_alarms_list: bool,
+
+    /// Optional webhook URL to forward fired/resolved alarms in --stats-watch mode.
+    #[arg(long = "stats-webhook")]
+    stats_webhook: Option<String>,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -269,6 +287,33 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.stats_alarms_list {
+        let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
+        let statuses = stats_svc.list_alarm_statuses().await;
+        println!("{}", serde_json::to_string_pretty(&statuses)?);
+        return Ok(());
+    }
+
+    if cli.stats_summary {
+        let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
+        let _ = stats_svc.snapshot_now(false).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = stats_svc.snapshot_now(false).await;
+        let summary = stats_svc.summary().await;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    if let Some(ref fmt) = cli.stats_export {
+        let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
+        let _ = stats_svc.snapshot_now(false).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = stats_svc.snapshot_now(cli.stats_procs).await;
+        let exported = stats_svc.export_history(fmt).await?;
+        print!("{exported}");
+        return Ok(());
+    }
+
     if let Some(secs) = cli.stats_watch {
         let cfg = StatsConfig {
             interval: Duration::from_secs(secs.max(1)),
@@ -276,6 +321,21 @@ async fn main() -> Result<()> {
             ..Default::default()
         };
         let stats_svc = StatsService::new(cfg, Some(db_mgr));
+        stats_svc
+            .add_alarm_sink(Arc::new(TracingAlarmSink))
+            .await;
+        let log_path = get_app_data_dir().join("logs").join("alarms.jsonl");
+        stats_svc
+            .add_alarm_sink(Arc::new(JsonlFileAlarmSink::new(log_path)))
+            .await;
+        if let Some(ref url) = cli.stats_webhook {
+            stats_svc
+                .add_alarm_sink(Arc::new(WebhookAlarmSink::new(
+                    url.clone(),
+                    Duration::from_secs(5),
+                )))
+                .await;
+        }
         let cb: fixai::stats::StatsEventCallback = Arc::new(|snap, events| {
             Box::pin(async move {
                 if let Ok(line) = serde_json::to_string(&snap) {

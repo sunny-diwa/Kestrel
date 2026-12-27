@@ -61,10 +61,12 @@ use crate::protocol::{
     CLIENT_EVENT_RESUME_WITH_CHANGES, CLIENT_EVENT_SAVE_ONBOARDING_CONFIG,
     CLIENT_EVENT_SAVE_WEB_SEARCH_SETTINGS, CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN,
     CLIENT_EVENT_SMOKE_TEST, CLIENT_EVENT_START, CLIENT_EVENT_STATS_DELETE_ALARM,
+    CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT, CLIENT_EVENT_STATS_EXPORT,
     CLIENT_EVENT_STATS_GET_ALARMS, CLIENT_EVENT_STATS_GET_ALARM_HISTORY,
-    CLIENT_EVENT_STATS_HISTORY, CLIENT_EVENT_STATS_SET_ALARM, CLIENT_EVENT_STATS_SNAPSHOT,
-    CLIENT_EVENT_STATS_SUBSCRIBE, CLIENT_EVENT_STATS_UNSUBSCRIBE, CLIENT_EVENT_STOP,
-    CLIENT_EVENT_SYNC_SESSION_STATE, CLIENT_EVENT_UPGRADE_OFFLINE_MODEL,
+    CLIENT_EVENT_STATS_HISTORY, CLIENT_EVENT_STATS_RESET_ALARMS, CLIENT_EVENT_STATS_SET_ALARM,
+    CLIENT_EVENT_STATS_SET_ALARM_ENABLED, CLIENT_EVENT_STATS_SNAPSHOT,
+    CLIENT_EVENT_STATS_SUBSCRIBE, CLIENT_EVENT_STATS_SUMMARY, CLIENT_EVENT_STATS_UNSUBSCRIBE,
+    CLIENT_EVENT_STOP, CLIENT_EVENT_SYNC_SESSION_STATE, CLIENT_EVENT_UPGRADE_OFFLINE_MODEL,
     CLIENT_EVENT_USER_MESSAGE, CLIENT_EVENT_YES_REPLY, SERVER_EVENT_AGENT_QUESTION,
     SERVER_EVENT_CATALOG_DATA, SERVER_EVENT_CHAT_REPLY, SERVER_EVENT_CLOSE_STATUS,
     SERVER_EVENT_CLOSE_WARNING, SERVER_EVENT_ERROR, SERVER_EVENT_EVIDENCE_UPDATE,
@@ -76,9 +78,13 @@ use crate::protocol::{
     SERVER_EVENT_SETTINGS_DATA, SERVER_EVENT_SMOKE_TEST_RESULT, SERVER_EVENT_SOLUTION_UPDATE,
     SERVER_EVENT_STATS_ALARMS_DATA, SERVER_EVENT_STATS_ALARM_HISTORY,
     SERVER_EVENT_STATS_ALARM_RESOLVED, SERVER_EVENT_STATS_ALARM_TRIGGERED,
-    SERVER_EVENT_STATS_HISTORY_DATA, SERVER_EVENT_STATS_UPDATE, SERVER_EVENT_STATUS_CHANGE,
+    SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA, SERVER_EVENT_STATS_EXPORT_DATA,
+    SERVER_EVENT_STATS_HISTORY_DATA, SERVER_EVENT_STATS_SUMMARY_DATA, SERVER_EVENT_STATS_UPDATE,
+    SERVER_EVENT_STATUS_CHANGE,
 };
-use crate::stats::{AlarmRule, StatsConfig, StatsEventCallback, StatsService};
+use crate::stats::{
+    AlarmRule, JsonlFileAlarmSink, StatsConfig, StatsEventCallback, StatsService, TracingAlarmSink,
+};
 use crate::runner::{
     build_powershell_command, get_session_dir, initiate_reboot_handshake, resolve_app_executable,
     restrict_administrators_acl, run_phase_with_watchdog, unregister_reboot_task,
@@ -397,6 +403,13 @@ impl FixAIServer {
             })
         });
         if !self.mock_mode {
+            self.stats_service
+                .add_alarm_sink(Arc::new(TracingAlarmSink))
+                .await;
+            let alarm_log_path = crate::db::get_app_data_dir().join("logs").join("alarms.jsonl");
+            self.stats_service
+                .add_alarm_sink(Arc::new(JsonlFileAlarmSink::new(alarm_log_path)))
+                .await;
             self.stats_service.start(Some(stats_cb)).await;
         }
 
@@ -2367,6 +2380,68 @@ impl FixAIServer {
                 self.send_to(
                     SERVER_EVENT_STATS_ALARM_HISTORY,
                     json!({"events": events}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_SUMMARY => {
+                let summary = self.stats_service.summary().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_SUMMARY_DATA,
+                    serde_json::to_value(&summary)?,
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_EXPORT => {
+                let parsed: crate::protocol::StatsExportPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let data = self.stats_service.export_history(&parsed.format).await?;
+                self.send_to(
+                    SERVER_EVENT_STATS_EXPORT_DATA,
+                    json!({
+                        "format": parsed.format,
+                        "data": data
+                    }),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_SET_ALARM_ENABLED => {
+                let parsed: crate::protocol::StatsSetAlarmEnabledPayload =
+                    serde_json::from_value(payload)?;
+                let updated = self
+                    .stats_service
+                    .set_alarm_enabled(&parsed.rule_id, parsed.enabled)
+                    .await?;
+                let statuses = self.stats_service.list_alarm_statuses().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARMS_DATA,
+                    json!({"updated": updated, "alarms": statuses}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_RESET_ALARMS => {
+                self.stats_service.reset_default_alarms().await?;
+                let statuses = self.stats_service.list_alarm_statuses().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_ALARMS_DATA,
+                    json!({"reset": true, "alarms": statuses}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT => {
+                let ctx = self.stats_service.diagnostic_context().await;
+                self.send_to(
+                    SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA,
+                    ctx,
                     req_id,
                     Some(client_id),
                 );
