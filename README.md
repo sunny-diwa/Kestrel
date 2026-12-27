@@ -1,0 +1,65 @@
+# FixAI — Rust Engine (`rust version/`)
+
+A ground-up native Rust rewrite of the FixAI (`iteration_2`) Python LangGraph diagnostic engine, designed for dramatically faster startup, lower memory usage, single-pass security scanning, and zero Python/LangChain runtime overhead.
+
+It preserves **full wire compatibility** with the existing Electron shell (`python version/iteration_2/electron/`) over the authenticated local WebSocket IPC protocol (`ws://127.0.0.1:<port>`, `.ipc_secret`, constant-time Bearer token auth, and monotonic `WSEnvelope` sequence numbers).
+
+## Why It Is Faster & Lighter Than Python
+
+| Area | Python (`iteration_2/`) | Rust (`rust version/`) |
+| --- | --- | --- |
+| Runtime | Python 3.11 + LangGraph + LangChain + Pydantic + httpx + websockets | Single stripped native binary (`opt-level = 3`, `lto = "fat"`, `panic = "abort"`) |
+| Static guardrails | Loop of 12 separate compiled `re.Pattern` scans | Single-pass `regex::RegexSet` DFA scan |
+| SQLite access | Opens & closes a new connection per query | Persistent WAL-mode connection (`Arc<Mutex<Connection>>`) with `PRAGMA busy_timeout=5000` & `synchronous=FULL` |
+| Workflow orchestration | Dynamic LangGraph graph + `AsyncSqliteSaver` reflection | Compiled native Rust async state machine + direct `graph_checkpoints` SQLite table |
+| LLM clients | `langchain-openai` / `langchain-anthropic` / `langchain-google-genai` | Pooled native `reqwest` (rustls-tls) HTTP/JSON clients |
+| WebSocket broadcast | Async lock around sequential `conn.send()` calls | Per-client unbounded channel writer tasks + lock-free `AtomicU64` sequence counter |
+| Safe-stop signaling | `asyncio.Event` | Lock-free `AtomicBool` (`StopSignal`) |
+| Ed25519 / SHA-256 / Zip | `cryptography` + Python `hashlib` + `zipfile` | Native `ed25519-dalek`, streaming `sha2`, `zip` with strict `enclosed_name()` Zip-Slip protection |
+
+## Module Architecture (`src/`)
+
+- `state.rs` — `TroubleshooterState`, `Evidence`, `WebSearch`, `HypothesisPhase`, `ConversationDelta`, `apply_delta_to_state()`, `delta_to_state_patch()`, and `build_security_auditor_inputs()` (strictly excludes `user_steering_notes` and user suggestions from security auditors).
+- `guardrails.rs` — Single-pass `RegexSet` pre-execution PowerShell safety scanner.
+- `credentials.rs` — OS credential manager integration (`FixAI/APIKey/<provider>`) using Windows Credential Manager on Windows, Keychain on macOS, and an in-memory fallback on Linux.
+- `hardware.rs` — Win32 `GlobalMemoryStatusEx` (16 GB Built-in Offline AI gate), DXGI 64-bit `DedicatedVideoMemory` & vendor detection, battery detection, `GetDiskFreeSpaceExW`, and CUDA/Vulkan/AVX2 probing.
+- `db.rs` — WAL-mode SQLite database manager with `idx_single_active`, crash-lock reconciliation, `app_config`, `conversation_log`, `conversation_delta`, and native `graph_checkpoints`.
+- `protocol.rs` — Typed `WSEnvelope`, `SequenceCounter`, all client/server event schemas, and `NODE_DISPLAY_NAMES`.
+- `offline_manifest_verifier.rs` — Ed25519 manifest signature verification, streaming SHA-256 validation, Zip-Slip-safe archive extraction, storage upgrade math, and asset downloader.
+- `models_dev_manager.rs` — Dynamic `models.dev` catalog fetcher, 24 h atomic cache, text-model filtering, and bundled fallback (`config/models.dev.fallback.json`).
+- `external_llm_manager.rs` — Concurrent probing for Ollama, LM Studio, and LocalAI endpoints.
+- `llm_factory.rs` — Unified `ChatClient` HTTP implementations (OpenAI-compatible, Google Gemini, Anthropic, Tavily) and 1-token smoke tests with secret redaction.
+- `llama_manager.rs` — Managed `llama-server.exe` supervisor bound to `127.0.0.1` with the 4-tier GPU → reduced offload → CPU → smaller model fallback ladder and safe model replacement.
+- `runner.rs` — 10-minute per-phase watchdog, Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), atomic `phase.txt` journaling, secret-redacted `log.txt`, transient lock exponential backoff, Tier 2 health gate, and `FixAI_RebootResume` reboot handshake.
+- `conversation_handler.rs` — Single-pass steering chat handler and deterministic mock delta extractor.
+- `nodes.rs` — All diagnostic, security-audit, 3-tier rollback, phased execution, and verification nodes, including quote-aware `Invoke-PhaseN` splitting.
+- `graph.rs` — Closed-loop async workflow executor with bounded max-3 parallel `Evidence_SubGraph` workers, Tavily bypass, mandatory interactive pauses, and post-reboot resume.
+- `server.rs` — Authenticated local WebSocket IPC server (`ws://127.0.0.1:<port>`).
+- `main.rs` — CLI entry point (`--dev`, `--server`, `--port`, `--resume-session`, `--mock-issue`, `--inject-exit`, `--db-path`, `--parent-pid`, `--storage-dir`).
+
+## Bundled Config (`config/`)
+
+- `models.dev.fallback.json`
+- `offline_manifest.fallback.json`
+- `offline_manifest.fallback.json.sig`
+
+## Build, Test & Run
+
+> Requires the Rust toolchain (`rustc` / `cargo`, edition 2021).
+
+```sh
+# Build optimized release binary
+cargo build --release
+
+# Run all unit & end-to-end integration tests
+cargo test
+
+# Run standalone mock diagnostic (matches Python CLI)
+cargo run --release -- --dev --mock-issue "No sound from speakers"
+
+# Run with fault injection (triggers automatic rollback)
+cargo run --release -- --mock-issue "No sound from speakers" --inject-exit 1:99
+
+# Start authenticated WebSocket IPC server
+cargo run --release -- --server --port 0
+```
