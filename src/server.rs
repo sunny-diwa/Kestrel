@@ -196,6 +196,8 @@ impl FixAIServer {
             models_dev_manager: ModelsDevManager::default(),
         };
 
+        let stats_service = StatsService::new(StatsConfig::default(), Some(db_manager.clone()));
+
         Ok(Self {
             db_path: resolved_db,
             ipc_secret_path: resolved_secret,
@@ -218,7 +220,7 @@ impl FixAIServer {
             next_client_id: Arc::new(AtomicU64::new(1)),
             state: Arc::new(AsyncMutex::new(state)),
             runner: Arc::new(AsyncMutex::new(None)),
-            stats_service: StatsService::new(StatsConfig::default(), Some(db_manager)),
+            stats_service,
         })
     }
 

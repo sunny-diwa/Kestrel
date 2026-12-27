@@ -3,12 +3,9 @@
 //! Uses direct OS APIs with delta state stored in-memory to avoid spawning PowerShell or WMI.
 //! Non-Windows targets use a minimal zero-overhead stub so `cargo test` runs on any OS.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::metrics::{
-    round2, safe_pct, BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats, GpuStats,
-    MemoryStats, NetworkInterfaceStats, NetworkTotals, ProcessSummary, SensorStats, StatsSnapshot,
-};
+use super::metrics::StatsSnapshot;
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -19,10 +16,15 @@ fn now_unix_ms() -> i64 {
 
 #[cfg(windows)]
 mod platform {
+    use super::super::metrics::{
+        round2, safe_pct, BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats, GpuStats,
+        MemoryStats, NetworkInterfaceStats, NetworkTotals, ProcessSummary, SensorStats,
+    };
     use super::*;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Instant;
     use windows::core::{Interface, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
@@ -520,6 +522,9 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
+    use super::super::metrics::{
+        CpuStats, DiskIoStats, MemoryStats, NetworkTotals, SensorStats,
+    };
     use super::*;
 
     pub struct PlatformCollector {
