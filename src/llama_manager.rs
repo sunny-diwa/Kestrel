@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{get_app_data_dir, get_program_data_dir};
-use crate::offline_manifest_verifier::verify_file_sha256;
+use crate::offline_manifest_verifier::{rename_or_copy_and_remove, verify_file_sha256};
 use crate::runner::{build_sanitized_env, WindowsJobObject};
 
 pub fn get_default_runtime_dir() -> PathBuf {
@@ -184,15 +184,15 @@ impl LlamaManager {
         if !model_path.is_file() {
             bail!("GGUF model file not found: {}", model_path.display());
         }
-        if is_real_sha256(expected_exe_sha256)
-            && !verify_file_sha256(exe_path, expected_exe_sha256.unwrap())
-        {
-            bail!("SHA-256 verification failed for {}", exe_path.display());
+        if let Some(sha) = expected_exe_sha256.filter(|s| is_real_sha256(Some(s))) {
+            if !verify_file_sha256(exe_path, sha) {
+                bail!("SHA-256 verification failed for {}", exe_path.display());
+            }
         }
-        if is_real_sha256(expected_model_sha256)
-            && !verify_file_sha256(model_path, expected_model_sha256.unwrap())
-        {
-            bail!("SHA-256 verification failed for {}", model_path.display());
+        if let Some(sha) = expected_model_sha256.filter(|s| is_real_sha256(Some(s))) {
+            if !verify_file_sha256(model_path, sha) {
+                bail!("SHA-256 verification failed for {}", model_path.display());
+            }
         }
         Ok(())
     }
@@ -468,7 +468,7 @@ impl LlamaManager {
         if let Some(parent) = active_model_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::rename(staged_model_path, active_model_path)?;
+        rename_or_copy_and_remove(staged_model_path, active_model_path)?;
 
         let launch_res = self
             .start_with_fallback(

@@ -52,6 +52,21 @@ pub struct StorageUpgradePlan {
     pub has_sufficient_space: Option<bool>,
 }
 
+/// Move a file atomically when on the same volume, falling back to copy + remove across drives.
+pub fn rename_or_copy_and_remove(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
 /// Validate `offline_manifest.json` bytes against an Ed25519 signature (raw 64-byte or base64).
 pub fn verify_offline_manifest(
     manifest_bytes: &[u8],
@@ -310,7 +325,9 @@ impl OfflineManifestManager {
                 self.fallback_path.display()
             );
         }
-        let sig_path = self.fallback_path.with_extension("json.sig");
+        let mut sig_os = self.fallback_path.as_os_str().to_os_string();
+        sig_os.push(".sig");
+        let sig_path = PathBuf::from(sig_os);
         if sig_path.is_file() {
             if let Ok(s_bytes) = fs::read(&sig_path) {
                 if verify_offline_manifest(&m_bytes, &s_bytes, &self.public_key_b64) {
@@ -552,7 +569,7 @@ pub async fn download_and_verify_file(
                 .into());
             }
 
-            fs::rename(&part_path, dest_path)?;
+            rename_or_copy_and_remove(&part_path, dest_path)?;
             Ok(())
         }
         .await;
