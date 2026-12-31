@@ -3,6 +3,8 @@ import React, { useState } from 'react';
 export function SettingsView({
   theme,
   onSetTheme,
+  approvalMode,
+  onSetApprovalMode,
   wsStatus,
   demoMode,
   onToggleDemo,
@@ -15,6 +17,52 @@ export function SettingsView({
 
   return (
     <div className="stack">
+      <div className="card">
+        <div className="card-header">
+          <span className="card-title">Command Approval & Security Mode</span>
+          <span className={`badge ${approvalMode === 'ask_every_command' ? 'warn' : 'ok'}`}>
+            {approvalMode === 'ask_every_command' ? 'ask every command' : 'read auto / write approval'}
+          </span>
+        </div>
+        <div className="muted" style={{ marginBottom: 10 }}>
+          Every PowerShell command passes static banned-pattern guardrails, a conservative static read/write
+          classifier, and an independent 2nd-pass LLM verification chat (without steering notes) that also
+          explains what the command will do. Fail-closed: uncertain commands are treated as write.
+        </div>
+        <div className="mode-grid">
+          <button
+            type="button"
+            className={`mode-card ${approvalMode === 'read_auto_write_approval' ? 'active' : ''}`}
+            onClick={() => onSetApprovalMode('read_auto_write_approval')}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
+              <strong>Read Auto, Write Approval</strong>
+              <span className="badge ok">Default</span>
+            </div>
+            <div className="muted">
+              Runs commands automatically only when verified read-only by both static rules and the
+              independent 2nd LLM pass. Every write or uncertain command pauses for approval with an
+              explanation.
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className={`mode-card ${approvalMode === 'ask_every_command' ? 'active' : ''}`}
+            onClick={() => onSetApprovalMode('ask_every_command')}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
+              <strong>Ask Every Command</strong>
+              <span className="badge warn">Strictest</span>
+            </div>
+            <div className="muted">
+              Requires explicit approval before every single read-only and write command. Shows the exact
+              script, 2nd-pass LLM verdict, and plain-English explanation before anything executes.
+            </div>
+          </button>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-header">
           <span className="card-title">Appearance</span>

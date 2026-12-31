@@ -44,12 +44,17 @@ export function App() {
   const [alarmEvents, setAlarmEvents] = useState([]);
   const [sessions, setSessions] = useState(() => demoSessions());
   const [settings, setSettings] = useState({
+    approval_mode: 'read_auto_write_approval',
     execution_mode: 'cloud',
     selected_provider: 'groq',
     selected_model: 'openai/gpt-oss-120b',
     web_search_enabled: true,
     offline_tier: 'vram_16gb',
   });
+  const [approvalMode, setApprovalMode] = useState('read_auto_write_approval');
+  const [pendingApprovals, setPendingApprovals] = useState([]);
+  const [approvalHistory, setApprovalHistory] = useState([]);
+  const approvalModeRef = useRef('read_auto_write_approval');
 
   // Workbench state
   const [agentStatus, setAgentStatus] = useState('idle');
@@ -64,6 +69,10 @@ export function App() {
   useEffect(() => {
     document.body.className = `theme-${theme}`;
   }, [theme]);
+
+  useEffect(() => {
+    approvalModeRef.current = approvalMode;
+  }, [approvalMode]);
 
   // Wire WebSocket IPC listeners
   useEffect(() => {
@@ -109,6 +118,18 @@ export function App() {
         case 'settings_data':
           setSettings(p);
           if (p.theme) setTheme(p.theme);
+          if (p.approval_mode) setApprovalMode(p.approval_mode);
+          break;
+        case 'command_approval_request':
+          if (p.approval_id) {
+            setPendingApprovals((prev) =>
+              prev.some((item) => item.approval_id === p.approval_id) ? prev : [...prev, p]
+            );
+            setAgentStatus('waiting_for_user');
+          }
+          break;
+        case 'command_approval_history_data':
+          if (Array.isArray(p.entries)) setApprovalHistory(p.entries);
           break;
         case 'status_change':
           if (p.status) setAgentStatus(p.status);
@@ -251,6 +272,126 @@ export function App() {
     if (!demoMode) ipcRef.current.send('set_theme', { theme: t });
   };
 
+  const handleSetApprovalMode = (mode) => {
+    const normalized = mode === 'ask_every_command' ? 'ask_every_command' : 'read_auto_write_approval';
+    setApprovalMode(normalized);
+    setSettings((prev) => ({ ...prev, approval_mode: normalized }));
+    if (!demoMode && wsStatus === 'connected') {
+      ipcRef.current.send('set_approval_mode', { mode: normalized });
+    }
+  };
+
+  const handleApprovalDecision = (approvalId, approved, reason = '') => {
+    const req = pendingApprovals.find((item) => item.approval_id === approvalId);
+    setPendingApprovals((prev) => prev.filter((item) => item.approval_id !== approvalId));
+
+    if (req) {
+      setApprovalHistory((prev) => [
+        {
+          approval_id: req.approval_id,
+          thread_id: req.thread_id || 'demo',
+          node: req.node || 'script_runner',
+          command: req.command || '',
+          command_kind: req.command_kind || 'write',
+          second_pass_verdict: req.second_pass_verdict || 'static_write_detected',
+          risk_level: req.risk_level || 'medium',
+          explanation: req.explanation || '',
+          approved,
+          auto_allowed: false,
+          reason: approved ? '' : reason || 'Denied by user',
+          timestamp_unix_ms: Date.now(),
+        },
+        ...prev,
+      ].slice(0, 60));
+    }
+
+    if (!demoMode && wsStatus === 'connected') {
+      ipcRef.current.send('command_approval_response', {
+        approval_id: approvalId,
+        approved,
+        reason,
+      });
+      setTimeout(() => ipcRef.current.send('get_approval_history', { limit: 50 }), 350);
+      return;
+    }
+
+    // Demo Mode progression
+    if (approvalId === 'demo-read-1') {
+      if (!approved) {
+        setAgentStatus('idle');
+        setMessages((prev) => [
+          ...prev,
+          { role: 'agent', text: `Read-only diagnostic command denied (${reason || 'Denied by user'}). No commands were executed.` },
+        ]);
+        return;
+      }
+      setEvidence([
+        { category: 'user_fact', task: 'System Snapshot', result_summary: `CPU ${snapshot?.cpu.total_usage_pct.toFixed(1)}% · RAM ${snapshot?.memory.usage_pct.toFixed(1)}%` },
+        { category: 'evidence', task: 'Service Check', result_summary: 'Audiosrv Status=Stopped StartType=Disabled' },
+      ]);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'agent', text: 'Read-only check approved and finished: Audiosrv is Stopped (Disabled). Preparing remediation approval request.' },
+      ]);
+      const writeReq = {
+        approval_id: 'demo-write-1',
+        thread_id: 'demo',
+        approval_mode: approvalModeRef.current,
+        node: 'script_runner',
+        command: 'Set-Service -Name Audiosrv -StartupType Automatic\nStart-Service -Name Audiosrv',
+        command_kind: 'write',
+        static_read_only: false,
+        static_write_reasons: ["Detected write/exec indicator `Set-Service`", "Detected write/exec indicator `Start-Service`"],
+        second_pass_checked: true,
+        second_pass_verdict: 'static_write_detected',
+        second_pass_concerns: [],
+        risk_level: 'medium',
+        explanation: 'Changes the Windows Audio service (Audiosrv) startup type to Automatic so it starts on boot, then immediately starts the service to restore audio.',
+        side_effects: [
+          'Modifies Windows service startup configuration (Audiosrv → Automatic).',
+          'Starts the Audiosrv service process.',
+        ],
+        blocked: false,
+        requires_approval: true,
+        timestamp_unix_ms: Date.now(),
+      };
+      setPendingApprovals([writeReq]);
+      setAgentStatus('waiting_for_user');
+    } else if (approvalId === 'demo-write-1') {
+      if (!approved) {
+        setHypotheses((prev) =>
+          prev.map((h) => ({
+            ...h,
+            status: 'rejected',
+            solutions: (h.solutions || []).map((s) => ({ ...s, status: 'denied' })),
+          }))
+        );
+        setAgentStatus('idle');
+        setMessages((prev) => [
+          ...prev,
+          { role: 'agent', text: `Write command denied (${reason || 'Denied by user'}). System was left unchanged.` },
+        ]);
+        return;
+      }
+      setHypotheses((prev) =>
+        prev.map((h) => ({
+          ...h,
+          solutions: (h.solutions || []).map((s) => ({
+            ...s,
+            status: 'executed',
+            output: 'Audiosrv StartupType=Automatic, Status=Running',
+          })),
+        }))
+      );
+      setMessages((prev) => [
+        ...prev,
+        { role: 'agent', text: 'Remediation approved and executed. Please verify if the problem is resolved.' },
+      ]);
+      setPendingQuestion({ id: 'verification_confirm', text: 'Is your problem solved?', buttons: ['Solved', 'Still broken'] });
+      setAgentStatus('waiting_for_user');
+    }
+  };
+
   const handleExport = (fmt) => {
     if (!demoMode && wsStatus === 'connected') {
       ipcRef.current.send('stats_export', { format: fmt });
@@ -334,28 +475,111 @@ export function App() {
       ipcRef.current.send('start', { problem });
     } else {
       setAgentStatus('working');
+      setPendingApprovals([]);
+      setPendingQuestion(null);
       setTimeout(() => {
-        setEvidence([
-          { category: 'user_fact', task: 'System Snapshot', result_summary: `CPU ${snapshot?.cpu.total_usage_pct.toFixed(1)}% · RAM ${snapshot?.memory.usage_pct.toFixed(1)}%` },
-          { category: 'evidence', task: 'Service Check', result_summary: 'Audiosrv Status=Stopped StartType=Disabled' },
-        ]);
+        const mode = approvalModeRef.current;
+        const readCmd = 'Get-Service -Name Audiosrv | Select-Object Name, Status, StartType | Format-List';
+        const readExpl =
+          'Reads the current status and startup type of the Windows Audio service (Audiosrv). Performs no modifications to files, registry, or services.';
+
         setHypotheses([
           {
-            text: `Diagnosed root cause for: ${problem}`,
+            text: `Investigating root cause for: ${problem}`,
             status: 'under_process',
             solutions: [
               {
                 text: 'Set Audiosrv StartupType to Automatic and start service',
-                status: 'approved',
+                status: 'awaiting_approval',
                 script: 'Set-Service -Name Audiosrv -StartupType Automatic\nStart-Service -Name Audiosrv',
               },
             ],
           },
         ]);
-        setMessages((prev) => [...prev, { role: 'agent', text: 'Pre-repair snapshot captured. Security audit passed. Ready to confirm.' }]);
-        setPendingQuestion({ id: 'verification_confirm', text: 'Is your problem solved?', buttons: ['Solved', 'Still broken'] });
+
+        if (mode === 'ask_every_command') {
+          setMessages((prev) => [
+            ...prev,
+            { role: 'agent', text: 'Ask Every Command mode is active: approve the double-verified read-only check before it runs.' },
+          ]);
+          setPendingApprovals([
+            {
+              approval_id: 'demo-read-1',
+              thread_id: 'demo',
+              approval_mode: mode,
+              node: 'run_evidence_code',
+              command: readCmd,
+              command_kind: 'read',
+              static_read_only: true,
+              static_write_reasons: [],
+              second_pass_checked: true,
+              second_pass_verdict: 'verified_read_only',
+              second_pass_concerns: [],
+              risk_level: 'low',
+              explanation: readExpl,
+              side_effects: [],
+              blocked: false,
+              requires_approval: true,
+              timestamp_unix_ms: Date.now(),
+            },
+          ]);
+          setAgentStatus('waiting_for_user');
+          return;
+        }
+
+        // read_auto_write_approval: log read check as auto-allowed and prompt for write command
+        setApprovalHistory((prev) => [
+          {
+            approval_id: `demo-read-auto-${Date.now()}`,
+            thread_id: 'demo',
+            node: 'run_evidence_code',
+            command: readCmd,
+            command_kind: 'read',
+            second_pass_verdict: 'verified_read_only',
+            risk_level: 'low',
+            explanation: readExpl,
+            approved: true,
+            auto_allowed: true,
+            reason: '',
+            timestamp_unix_ms: Date.now(),
+          },
+          ...prev,
+        ].slice(0, 60));
+
+        setEvidence([
+          { category: 'user_fact', task: 'System Snapshot', result_summary: `CPU ${snapshot?.cpu.total_usage_pct.toFixed(1)}% · RAM ${snapshot?.memory.usage_pct.toFixed(1)}%` },
+          { category: 'evidence', task: 'Service Check', result_summary: 'Audiosrv Status=Stopped StartType=Disabled' },
+        ]);
+        setMessages((prev) => [
+          ...prev,
+          { role: 'agent', text: 'Read-only diagnostic passed 2nd-pass LLM verification and ran automatically. Review and approve the write remediation below.' },
+        ]);
+        setPendingApprovals([
+          {
+            approval_id: 'demo-write-1',
+            thread_id: 'demo',
+            approval_mode: mode,
+            node: 'script_runner',
+            command: 'Set-Service -Name Audiosrv -StartupType Automatic\nStart-Service -Name Audiosrv',
+            command_kind: 'write',
+            static_read_only: false,
+            static_write_reasons: ["Detected write/exec indicator `Set-Service`", "Detected write/exec indicator `Start-Service`"],
+            second_pass_checked: true,
+            second_pass_verdict: 'static_write_detected',
+            second_pass_concerns: [],
+            risk_level: 'medium',
+            explanation: 'Changes the Windows Audio service (Audiosrv) startup type to Automatic so it starts on boot, then immediately starts the service to restore audio.',
+            side_effects: [
+              'Modifies Windows service startup configuration (Audiosrv → Automatic).',
+              'Starts the Audiosrv service process.',
+            ],
+            blocked: false,
+            requires_approval: true,
+            timestamp_unix_ms: Date.now(),
+          },
+        ]);
         setAgentStatus('waiting_for_user');
-      }, 600);
+      }, 450);
     }
   };
 
@@ -471,9 +695,21 @@ export function App() {
               agentStatus={agentStatus}
               pendingQuestion={pendingQuestion}
               diagnosticFacts={diagnosticFacts}
+              approvalMode={approvalMode}
+              onSetApprovalMode={handleSetApprovalMode}
+              pendingApprovals={pendingApprovals}
+              approvalHistory={approvalHistory}
+              onApprovalDecision={handleApprovalDecision}
               onSendMessage={handleSendMessage}
               onStartDiagnostic={handleStartDiagnostic}
-              onStop={() => ipcRef.current.send('stop', {})}
+              onStop={() => {
+                setPendingApprovals([]);
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('stop', {});
+                } else {
+                  setAgentStatus('idle');
+                }
+              }}
               onResume={(withChanges) =>
                 ipcRef.current.send(withChanges ? 'resume_with_changes' : 'resume_without_changes', {})
               }
@@ -500,6 +736,8 @@ export function App() {
             <SettingsView
               theme={theme}
               onSetTheme={handleSetTheme}
+              approvalMode={approvalMode}
+              onSetApprovalMode={handleSetApprovalMode}
               wsStatus={wsStatus}
               demoMode={demoMode}
               onToggleDemo={() => setDemoMode((d) => !d)}

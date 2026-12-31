@@ -47,6 +47,7 @@ export class FixAIIpcClient {
         this.send('stats_diagnostics_context', {});
         this.send('list_sessions', {});
         this.send('get_settings', {});
+        this.send('get_approval_history', { limit: 50 });
       };
 
       ws.onmessage = (event) => {
