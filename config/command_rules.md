@@ -64,3 +64,15 @@ Never generate, recommend, or attempt to bypass static blocks for:
    - `read_auto_write_approval` *(default)*: Auto-run only double-verified read-only commands; require explicit user approval for every write or uncertain command.
    - `ask_every_command`: Require explicit user approval for every single read-only and write command.
 6. Every evaluated command and decision is recorded in the SQLite `command_approval_log`.
+
+---
+
+## 6. External Attack Surface / Port-Opening Policy (Last Resort Only)
+
+- **NEVER** open inbound ports, disable Windows Firewall (`netsh advfirewall set ... state off`, `Set-NetFirewallProfile -Enabled False`), add broad `Allow` firewall rules, configure `portproxy`, enable RDP (`fDenyTSConnections=0`), WinRM/PSRemoting, SMB shares, SSH/Telnet/RemoteRegistry, reverse tunnels (`ssh -R`, `ngrok`, `cloudflared`), ad-hoc listeners (`TcpListener`/`HttpListener`), add local admin accounts, or disable Defender unless it is proven to be the **only viable way** to fix the issue.
+- If exposure is truly unavoidable:
+  1. Restrict scope tightly (bind `127.0.0.1` instead of `0.0.0.0`, single port, specific remote IP if applicable, shortest possible lifetime).
+  2. Explicitly document **`why_no_safer_alternative`** (verified by the independent 2nd verify agent).
+  3. **Always provide exact paired `reclose_commands`** (e.g., `Remove-NetFirewallRule -DisplayName '...'`, `netsh interface portproxy delete ...`, `Set-NetFirewallProfile -Enabled True`, `Stop-Service sshd`) to close the port and restore defenses immediately after use.
+  4. Commands that open external exposure **cannot** run without concrete `reclose_commands` and explicit user approval, even in `read_auto_write_approval` mode.
+
