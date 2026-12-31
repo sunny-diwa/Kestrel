@@ -125,7 +125,7 @@ fn valid_thread_id_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("valid thread_id regex"))
 }
 
-fn is_safe_thread_id(thread_id: &str) -> bool {
+pub fn is_safe_thread_id(thread_id: &str) -> bool {
     !thread_id.is_empty()
         && thread_id != "."
         && thread_id != ".."
@@ -306,7 +306,22 @@ impl DatabaseManager {
                     timestamp_unix_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_cmd_approval_ts
-                    ON command_approval_log(timestamp_unix_ms DESC);",
+                    ON command_approval_log(timestamp_unix_ms DESC);
+                CREATE TABLE IF NOT EXISTS open_exposures (
+                    exposure_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    node TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    exposure_scope TEXT NOT NULL,
+                    why_no_safer_alternative TEXT NOT NULL,
+                    reclose_commands_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    notes TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    closed_at_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_open_exposures_status
+                    ON open_exposures(status, created_at_ms DESC);",
             )?;
 
             // Migrate legacy `session_id` column to `thread_id` if present
@@ -944,6 +959,99 @@ impl DatabaseManager {
                     auto_allowed: r.get::<_, i64>(9)? != 0,
                     reason: r.get(10)?,
                     timestamp_unix_ms: r.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ------------------------------------------------------------------
+    // Open External Exposures Ledger (ports / firewalls / remote access)
+    // ------------------------------------------------------------------
+
+    pub fn record_open_exposure(
+        &self,
+        entry: &crate::command_gate::OpenExposureRecord,
+    ) -> Result<()> {
+        let reclose_json = serde_json::to_string(&entry.reclose_commands)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO open_exposures (
+                exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
+                reclose_commands_json, status, notes, created_at_ms, closed_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(exposure_id) DO UPDATE SET
+                 status = excluded.status,
+                 notes = excluded.notes,
+                 closed_at_ms = excluded.closed_at_ms;",
+            params![
+                entry.exposure_id,
+                entry.thread_id,
+                entry.node,
+                entry.command,
+                entry.exposure_scope,
+                entry.why_no_safer_alternative,
+                reclose_json,
+                entry.status,
+                entry.notes,
+                entry.created_at_ms,
+                entry.closed_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_exposure_status(
+        &self,
+        exposure_id: &str,
+        status: &str,
+        notes: &str,
+        closed_at_ms: Option<i64>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "UPDATE open_exposures
+             SET status = ?1, notes = ?2, closed_at_ms = ?3
+             WHERE exposure_id = ?4;",
+            params![status, notes, closed_at_ms, exposure_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_open_exposures(
+        &self,
+        only_open: bool,
+    ) -> Result<Vec<crate::command_gate::OpenExposureRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let sql = if only_open {
+            "SELECT exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
+                    reclose_commands_json, status, notes, created_at_ms, closed_at_ms
+             FROM open_exposures WHERE status = 'open'
+             ORDER BY created_at_ms DESC;"
+        } else {
+            "SELECT exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
+                    reclose_commands_json, status, notes, created_at_ms, closed_at_ms
+             FROM open_exposures
+             ORDER BY created_at_ms DESC LIMIT 100;"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let raw_json: String = r.get(6)?;
+                let reclose_commands: Vec<String> =
+                    serde_json::from_str(&raw_json).unwrap_or_default();
+                Ok(crate::command_gate::OpenExposureRecord {
+                    exposure_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    node: r.get(2)?,
+                    command: r.get(3)?,
+                    exposure_scope: r.get(4)?,
+                    why_no_safer_alternative: r.get(5)?,
+                    reclose_commands,
+                    status: r.get(7)?,
+                    notes: r.get(8)?,
+                    created_at_ms: r.get(9)?,
+                    closed_at_ms: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

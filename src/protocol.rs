@@ -91,6 +91,8 @@ pub const CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT: &str = "stats_diagnostics_cont
 pub const CLIENT_EVENT_SET_APPROVAL_MODE: &str = "set_approval_mode";
 pub const CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE: &str = "command_approval_response";
 pub const CLIENT_EVENT_GET_APPROVAL_HISTORY: &str = "get_approval_history";
+pub const CLIENT_EVENT_GET_OPEN_EXPOSURES: &str = "get_open_exposures";
+pub const CLIENT_EVENT_CLOSE_EXPOSURE: &str = "close_exposure";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartPayload {
@@ -281,6 +283,21 @@ pub struct ApprovalHistoryPayload {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct CloseExposurePayload {
+    pub exposure_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct OpenExposuresPayload {
+    #[serde(default = "default_true_flag")]
+    pub only_open: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Server -> Client Event Names
 // ---------------------------------------------------------------------------
@@ -321,6 +338,7 @@ pub const SERVER_EVENT_STATS_EXPORT_DATA: &str = "stats_export_data";
 pub const SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA: &str = "stats_diagnostics_context_data";
 pub const SERVER_EVENT_COMMAND_APPROVAL_REQUEST: &str = "command_approval_request";
 pub const SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA: &str = "command_approval_history_data";
+pub const SERVER_EVENT_OPEN_EXPOSURES_DATA: &str = "open_exposures_data";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {
