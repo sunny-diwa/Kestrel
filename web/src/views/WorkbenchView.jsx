@@ -46,8 +46,26 @@ function CommandApprovalCard({ req, onDecision }) {
       </div>
 
       <div className="approval-expl">
-        <div className="muted" style={{ fontSize: 11, fontWeight: 600, marginBottom: 3, textTransform: 'uppercase' }}>
-          What this command will do
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4, flexWrap: 'wrap' }}>
+          <div className="muted" style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase' }}>
+            What this command will do
+          </div>
+          <span
+            className={`badge ${
+              req.explanation_source === 'fallback'
+                ? 'warn'
+                : req.explanation_source === 'guardrail'
+                ? 'crit'
+                : 'info'
+            }`}
+            style={{ fontSize: 10 }}
+          >
+            {req.explanation_source === 'fallback'
+              ? 'Fallback summary (2nd verify agent unavailable)'
+              : req.explanation_source === 'guardrail'
+              ? 'Static guardrail'
+              : 'Written by 2nd verify agent'}
+          </span>
         </div>
         <div>{req.explanation || 'No explanation provided.'}</div>
         {Array.isArray(req.side_effects) && req.side_effects.length > 0 && (

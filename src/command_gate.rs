@@ -120,6 +120,8 @@ pub struct CommandGateAssessment {
     pub second_pass_concerns: Vec<String>,
     pub risk_level: String, // "low" | "medium" | "high" | "critical"
     pub explanation: String,
+    #[serde(default)]
+    pub explanation_source: String, // "second_pass_llm" | "fallback" | "guardrail"
     pub side_effects: Vec<String>,
     pub blocked: bool,
     pub block_reason: Option<String>,
@@ -253,6 +255,7 @@ pub async fn verify_and_explain_command(
             second_pass_concerns: guardrail.violations.clone(),
             risk_level: "critical".to_string(),
             explanation: "Blocked outright by static safety guardrails due to catastrophic command pattern.".to_string(),
+            explanation_source: "guardrail".to_string(),
             side_effects: vec!["Potentially destructive system operation (blocked).".to_string()],
             blocked: true,
             block_reason: Some(guardrail.violations.join("; ")),
@@ -268,6 +271,7 @@ pub async fn verify_and_explain_command(
     let mut second_pass_verdict;
     let mut second_pass_concerns = Vec::new();
     let mut explanation = String::new();
+    let mut explanation_source = String::new();
     let mut side_effects = Vec::new();
     let mut risk_level = if static_check.is_read_only {
         "low".to_string()
@@ -311,8 +315,10 @@ pub async fn verify_and_explain_command(
         {
             Ok(resp) => {
                 let conf = resp.confidence.trim().to_lowercase();
-                if !resp.explanation.trim().is_empty() {
+                let has_llm_explanation = !resp.explanation.trim().is_empty();
+                if has_llm_explanation {
                     explanation = resp.explanation.trim().to_string();
+                    explanation_source = "second_pass_llm".to_string();
                 }
                 side_effects = resp.side_effects;
                 second_pass_concerns = resp.concerns;
@@ -322,7 +328,11 @@ pub async fn verify_and_explain_command(
                     effective_kind = CommandKind::Write;
                     second_pass_verdict = SecondPassVerdict::StaticWriteDetected;
                     risk_level = normalize_risk(&resp.risk_level, CommandKind::Write);
-                } else if resp.is_read_only && conf == "high" && second_pass_concerns.is_empty() {
+                } else if resp.is_read_only
+                    && conf == "high"
+                    && second_pass_concerns.is_empty()
+                    && has_llm_explanation
+                {
                     effective_kind = CommandKind::Read;
                     second_pass_verdict = SecondPassVerdict::VerifiedReadOnly;
                     risk_level = normalize_risk(&resp.risk_level, CommandKind::Read);
@@ -336,6 +346,15 @@ pub async fn verify_and_explain_command(
                                 .to_string(),
                         );
                     }
+                } else if !has_llm_explanation {
+                    // Fail-closed: the 2nd verify agent must describe what the command will do.
+                    effective_kind = CommandKind::Write;
+                    second_pass_verdict = SecondPassVerdict::UncertainFailClosed;
+                    risk_level = normalize_risk(&resp.risk_level, CommandKind::Write);
+                    second_pass_concerns.push(
+                        "Independent 2nd verify agent did not provide a description of what the command will do; failing closed and requiring approval."
+                            .to_string(),
+                    );
                 } else {
                     // Fail-closed when confidence != high or concerns are non-empty.
                     effective_kind = CommandKind::Write;
@@ -381,6 +400,7 @@ pub async fn verify_and_explain_command(
         let (det_expl, det_effects) =
             deterministic_explanation(script, node, effective_kind == CommandKind::Read);
         explanation = det_expl;
+        explanation_source = "fallback".to_string();
         if side_effects.is_empty() {
             side_effects = det_effects;
         }
@@ -403,6 +423,7 @@ pub async fn verify_and_explain_command(
         second_pass_concerns,
         risk_level,
         explanation,
+        explanation_source,
         side_effects,
         blocked: false,
         block_reason: None,

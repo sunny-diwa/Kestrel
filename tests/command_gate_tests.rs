@@ -191,7 +191,32 @@ async fn test_second_pass_fails_closed_on_medium_confidence_and_errors() {
     .await;
     assert_eq!(a2.command_kind, CommandKind::Write);
     assert_eq!(a2.second_pass_verdict, SecondPassVerdict::UncertainFailClosed);
+    assert_eq!(a2.explanation_source, "fallback");
     assert!(a2.requires_approval);
+
+    let missing_desc_llm = StubChatClient {
+        response: Ok(r#"{
+            "is_read_only": true,
+            "confidence": "high",
+            "risk_level": "low",
+            "explanation": "",
+            "side_effects": [],
+            "concerns": []
+        }"#
+        .to_string()),
+    };
+    let a3 = verify_and_explain_command(
+        "Get-Service -Name Audiosrv",
+        "run_evidence_code",
+        ApprovalMode::ReadAutoWriteApproval,
+        Some(&missing_desc_llm),
+        false,
+    )
+    .await;
+    assert_eq!(a3.command_kind, CommandKind::Write);
+    assert_eq!(a3.second_pass_verdict, SecondPassVerdict::UncertainFailClosed);
+    assert_eq!(a3.explanation_source, "fallback");
+    assert!(a3.requires_approval);
 }
 
 #[tokio::test]
@@ -218,6 +243,7 @@ async fn test_verified_read_auto_vs_ask_every_command_policy() {
     .await;
     assert_eq!(auto_res.command_kind, CommandKind::Read);
     assert_eq!(auto_res.second_pass_verdict, SecondPassVerdict::VerifiedReadOnly);
+    assert_eq!(auto_res.explanation_source, "second_pass_llm");
     assert!(!auto_res.requires_approval);
 
     let strict_res = verify_and_explain_command(

@@ -347,6 +347,7 @@ export function App() {
         second_pass_concerns: [],
         risk_level: 'medium',
         explanation: 'Changes the Windows Audio service (Audiosrv) startup type to Automatic so it starts on boot, then immediately starts the service to restore audio.',
+        explanation_source: 'second_pass_llm',
         side_effects: [
           'Modifies Windows service startup configuration (Audiosrv → Automatic).',
           'Starts the Audiosrv service process.',
@@ -517,6 +518,7 @@ export function App() {
               second_pass_concerns: [],
               risk_level: 'low',
               explanation: readExpl,
+              explanation_source: 'second_pass_llm',
               side_effects: [],
               blocked: false,
               requires_approval: true,
@@ -569,6 +571,7 @@ export function App() {
             second_pass_concerns: [],
             risk_level: 'medium',
             explanation: 'Changes the Windows Audio service (Audiosrv) startup type to Automatic so it starts on boot, then immediately starts the service to restore audio.',
+            explanation_source: 'second_pass_llm',
             side_effects: [
               'Modifies Windows service startup configuration (Audiosrv → Automatic).',
               'Starts the Audiosrv service process.',
