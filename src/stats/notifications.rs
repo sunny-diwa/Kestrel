@@ -97,6 +97,13 @@ impl AlarmSink for WebhookAlarmSink {
         if self.url.trim().is_empty() {
             return;
         }
+        let validated = match crate::external_llm_manager::validate_outbound_url(&self.url, true) {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!("Refusing insecure stats alarm webhook URL: {e}");
+                return;
+            }
+        };
         let body = json!({
             "source": "fixai-stats",
             "rule_id": event.rule_id,
@@ -109,7 +116,7 @@ impl AlarmSink for WebhookAlarmSink {
             "text": event.message,
             "timestamp_unix_ms": event.timestamp_unix_ms,
         });
-        if let Err(e) = self.client.post(&self.url).json(&body).send().await {
+        if let Err(e) = self.client.post(&validated).json(&body).send().await {
             tracing::warn!(
                 "Failed to deliver stats alarm webhook: {}",
                 redact_secrets(&e.to_string(), &[])
@@ -131,8 +138,8 @@ impl AlarmSink for WindowsToastAlarmSink {
             } else {
                 format!("FixAI Stats — {:?} Alarm", event.severity)
             };
-            let body = event.message.replace('\'', "''");
-            let safe_title = title.replace('\'', "''");
+            let body = crate::runner::escape_ps_single_quoted(&event.message);
+            let safe_title = crate::runner::escape_ps_single_quoted(&title);
             let script = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
                  $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \

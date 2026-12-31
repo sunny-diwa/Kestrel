@@ -6,6 +6,8 @@ function verdictMeta(verdict) {
       return { label: '2nd LLM: Verified Read-Only', cls: 'ok' };
     case 'flagged_write':
       return { label: '2nd LLM: Flagged Write', cls: 'warn' };
+    case 'external_exposure':
+      return { label: 'CRITICAL: Opens External Exposure', cls: 'crit' };
     case 'uncertain_fail_closed':
       return { label: '2nd LLM: Uncertain (Fail-Closed)', cls: 'warn' };
     case 'static_write_detected':
@@ -52,19 +54,21 @@ function CommandApprovalCard({ req, onDecision }) {
           </div>
           <span
             className={`badge ${
-              req.explanation_source === 'fallback'
-                ? 'warn'
+              req.explanation_source === 'second_pass_llm'
+                ? 'info'
                 : req.explanation_source === 'guardrail'
                 ? 'crit'
-                : 'info'
+                : 'warn'
             }`}
             style={{ fontSize: 10 }}
           >
-            {req.explanation_source === 'fallback'
-              ? 'Fallback summary (2nd verify agent unavailable)'
+            {req.explanation_source === 'second_pass_llm'
+              ? 'Written by 2nd verify agent'
               : req.explanation_source === 'guardrail'
               ? 'Static guardrail'
-              : 'Written by 2nd verify agent'}
+              : req.explanation_source === 'fallback'
+              ? 'Fallback summary (2nd verify agent unavailable)'
+              : 'Unverified explanation source'}
           </span>
         </div>
         <div>{req.explanation || 'No explanation provided.'}</div>
@@ -76,6 +80,35 @@ function CommandApprovalCard({ req, onDecision }) {
           </ul>
         )}
       </div>
+
+      {req.opens_external_surface && (
+        <div className="exposure-banner">
+          <strong style={{ color: 'var(--crit)', fontSize: 11.5, textTransform: 'uppercase' }}>
+            Warning: Opens External Attack Surface / Weakens Defenses
+          </strong>
+          {req.exposure_scope && (
+            <div style={{ marginTop: 4 }}><strong>Scope:</strong> {req.exposure_scope}</div>
+          )}
+          {req.why_no_safer_alternative && (
+            <div style={{ marginTop: 3 }}><strong>Why last resort:</strong> {req.why_no_safer_alternative}</div>
+          )}
+          {Array.isArray(req.exposure_reasons) && req.exposure_reasons.length > 0 && (
+            <ul className="approval-list">
+              {req.exposure_reasons.map((r, idx) => (
+                <li key={idx}>{r}</li>
+              ))}
+            </ul>
+          )}
+          {Array.isArray(req.reclose_commands) && req.reclose_commands.length > 0 && (
+            <div className="reclose-box" style={{ marginTop: 6 }}>
+              <strong style={{ color: 'var(--ok)', fontSize: 11, textTransform: 'uppercase' }}>
+                Paired re-close / re-harden commands (tracked for cleanup)
+              </strong>
+              <pre className="code-block" style={{ marginTop: 4 }}>{req.reclose_commands.join('\n')}</pre>
+            </div>
+          )}
+        </div>
+      )}
 
       {uniqueConcerns.length > 0 && (
         <div className="approval-concerns">
@@ -133,6 +166,8 @@ export function WorkbenchView({
   onSetApprovalMode,
   pendingApprovals,
   approvalHistory,
+  openExposures = [],
+  onCloseExposure,
   onApprovalDecision,
   onSendMessage,
   onStartDiagnostic,
@@ -252,6 +287,38 @@ export function WorkbenchView({
             </div>
           ) : (
             <div className="muted">No active stats facts yet.</div>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-header">
+            <span className="card-title">Open Network Exposures</span>
+            <span className={`badge ${openExposures.length ? 'crit' : 'ok'}`}>
+              {openExposures.length ? `${openExposures.length} open` : 'none open'}
+            </span>
+          </div>
+          {openExposures.length ? (
+            <div className="stack" style={{ gap: 6 }}>
+              {openExposures.map((exp) => (
+                <div key={exp.exposure_id} className="exposure-banner">
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <strong style={{ fontSize: 12 }}>{exp.exposure_scope || exp.node}</strong>
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => onCloseExposure && onCloseExposure(exp.exposure_id)}
+                    >
+                      Run Re-Close
+                    </button>
+                  </div>
+                  <pre className="code-block" style={{ fontSize: 10.5, padding: '5px 7px' }}>
+                    {(exp.reclose_commands || []).join('\n')}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="muted">No temporary ports or weakened firewall rules are currently open.</div>
           )}
         </div>
 

@@ -77,12 +77,53 @@ pub const LINUX_WRITE_MUTATION_PATTERNS: &[&str] = &[
     r"(?i)\b(bash|sh|dash|zsh|fish|python|python2|python3|perl|ruby|node)\b",
 ];
 
+/// External-exposure / port-opening / firewall-weakening / defense-disabling patterns.
+/// Any match is escalated to critical `exposure` risk: allowed ONLY as last resort with
+/// verified justification AND mandatory paired re-close / re-harden commands.
+pub const EXTERNAL_EXPOSURE_PATTERNS: &[&str] = &[
+    // Windows firewall disabling, inbound allow rules, port forwarding, URL ACLs, listeners
+    r"(?i)\bnetsh(\.exe)?\s+advfirewall\s+set\s+\S+\s+state\s+off\b",
+    r"(?i)\bnetsh(\.exe)?\s+advfirewall\s+firewall\s+add\s+rule\b.*\bdir\s*=\s*in\b",
+    r"(?i)\bset-netfirewallprofile\b.*(-enabled\s+(\$?false|0)|-defaultinboundaction\s+allow)",
+    r"(?i)\bnew-netfirewallrule\b.*-direction\s+inbound.*-action\s+allow",
+    r"(?i)\bnew-netfirewallrule\b.*-action\s+allow.*-direction\s+inbound",
+    r"(?i)\bnetsh(\.exe)?\s+interface\s+portproxy\s+add\b",
+    r"(?i)\bnetsh(\.exe)?\s+http\s+add\s+urlacl\b",
+    r"(?i)\b(system\.net\.sockets\.tcplistener|system\.net\.httplistener|httplistener|tcplistener)\b",
+    // Windows remote access, SMB, accounts, Defender, execution policy
+    r"(?i)\b(enable-psremoting|winrm(\.cmd)?\s+quickconfig|set-item\s+wsman:)\b",
+    r"(?i)\bfdenytsconnections\b.*\b0\b",
+    r"(?i)\b(new-smbshare|net(\.exe)?\s+share\b|set-smbserverconfiguration\b.*-enablesmb1protocol\s+\$?true)",
+    r"(?i)\b(start-service|set-service)\b.*\b(sshd|termservice|remoteregistry|tlntsvr)\b",
+    r"(?i)\b(net(\.exe)?\s+user\b.*/add|net(\.exe)?\s+localgroup\b.*administrators.*/add|new-localuser|add-localgroupmember\b.*administrators)\b",
+    r"(?i)\b(set-mppreference\b.*-disablerealtimemonitoring\s+\$?true|add-mppreference\b.*-exclusion(path|process|extension))\b",
+    r"(?i)\bset-executionpolicy\b.*\b(unrestricted|bypass)\b",
+    // Linux firewall disabling, inbound allow rules, NAT/DNAT, remote access services
+    r"(?i)\bufw\s+(disable|default\s+allow|allow)\b",
+    r"(?i)\biptables\b.*(-P\s+INPUT\s+ACCEPT|-F\b|--flush\b|-j\s+ACCEPT|-j\s+DNAT|-j\s+REDIRECT)",
+    r"(?i)\bip6tables\b.*(-P\s+INPUT\s+ACCEPT|-F\b|--flush\b|-j\s+ACCEPT|-j\s+DNAT|-j\s+REDIRECT)",
+    r"(?i)\bnft\b.*(flush\s+ruleset|policy\s+accept|\baccept\b)",
+    r"(?i)\bfirewall-cmd\b.*(--add-port|--add-service|--add-forward-port|--set-default-zone=trusted|--add-masquerade)",
+    r"(?i)\bsystemctl\s+(stop|disable|mask)\s+(ufw|firewalld|nftables|apparmor)\b",
+    r"(?i)\bsystemctl\s+(start|enable|restart)\s+(ssh|sshd|xrdp|smbd|nmbd|nfs-server|nfs-kernel-server|vsftpd|telnet|telnetd|vncserver|x11vnc)\b",
+    r"(?i)\b(permitrootlogin\s+yes|passwordauthentication\s+yes|gatewayports\s+yes|allowtcpforwarding\s+yes)\b",
+    // Ad-hoc listeners, tunnels, Docker host/privileged/0.0.0.0, MAC disabling, forwarding, SSH auth
+    r"(?i)\b(python[23]?\s+-m\s+http\.server|php\s+-S\s+0\.0\.0\.0|busybox\s+httpd|(?:nc|ncat|netcat)\b.*\s-[a-z]*l|socat\b.*tcp-?listen)\b",
+    r"(?i)\b(ssh\b.*\s-[RLD]\s|ngrok\b|cloudflared\b|tailscale\s+funnel|frpc\b|chisel\b)",
+    r"(?i)\bdocker\s+run\b.*(--network\s+host|--net=host|--privileged|-p\s+0\.0\.0\.0:)",
+    r"(?i)\b(setenforce\s+0|aa-disable|sysctl\s+(-w\s+)?net\.ipv4\.(ip_forward|conf\.[^=]+\.route_localnet)\s*=\s*1)\b",
+    r"(?i)(authorized_keys|/etc/hosts\.allow|\bNOPASSWD\b)",
+];
+
 struct CompiledGuardrails {
     banned_patterns: Vec<&'static str>,
     set: RegexSet,
     regexes: Vec<Regex>,
     write_set: RegexSet,
     write_regexes: Vec<Regex>,
+    exposure_set: RegexSet,
+    exposure_regexes: Vec<Regex>,
+    backtick_obf_re: Regex,
 }
 
 fn compiled() -> &'static CompiledGuardrails {
@@ -105,14 +146,84 @@ fn compiled() -> &'static CompiledGuardrails {
             .iter()
             .map(|p| Regex::new(p).expect("valid write regex"))
             .collect();
+
+        let exposure_set =
+            RegexSet::new(EXTERNAL_EXPOSURE_PATTERNS).expect("valid exposure regex set");
+        let exposure_regexes = EXTERNAL_EXPOSURE_PATTERNS
+            .iter()
+            .map(|p| Regex::new(p).expect("valid exposure regex"))
+            .collect();
+
+        let backtick_obf_re =
+            Regex::new(r"[A-Za-z]`[A-Za-z-]").expect("valid backtick obfuscation regex");
+
         CompiledGuardrails {
             banned_patterns,
             set,
             regexes,
             write_set,
             write_regexes,
+            exposure_set,
+            exposure_regexes,
+            backtick_obf_re,
         }
     })
+}
+
+/// Remove PowerShell backtick escapes inserted between word characters (e.g. ``I`nvoke-E`xpression``)
+/// so static regexes cannot be bypassed via backtick obfuscation.
+pub fn normalize_for_guardrail_scan(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`'
+            && i > 0
+            && i + 1 < chars.len()
+            && !chars[i - 1].is_whitespace()
+            && !chars[i + 1].is_whitespace()
+        {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Result of checking whether a command opens ports, weakens firewalls, or exposes the host.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExternalExposureCheck {
+    pub opens_external_surface: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Detect commands that open network ports, disable firewalls/defenses, or enable remote access.
+pub fn classify_external_exposure(script: &str) -> ExternalExposureCheck {
+    if script.trim().is_empty() {
+        return ExternalExposureCheck::default();
+    }
+    let normalized = normalize_for_guardrail_scan(script);
+    let guard = compiled();
+    let matches = guard.exposure_set.matches(&normalized);
+    let raw_matches = guard.exposure_set.matches(script);
+    let mut reasons = Vec::new();
+    for idx in 0..EXTERNAL_EXPOSURE_PATTERNS.len() {
+        if matches.matched(idx) || raw_matches.matched(idx) {
+            let snippet = guard.exposure_regexes[idx]
+                .find(&normalized)
+                .or_else(|| guard.exposure_regexes[idx].find(script))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            reasons.push(format!("External exposure indicator `{snippet}`"));
+        }
+    }
+    ExternalExposureCheck {
+        opens_external_surface: !reasons.is_empty(),
+        reasons,
+    }
 }
 
 /// Result of conservative static read-only vs. write/mutation analysis.
@@ -123,15 +234,16 @@ pub struct StaticReadOnlyCheck {
     pub write_reasons: Vec<String>,
 }
 
-/// Conservatively determine whether a PowerShell script is strictly read-only.
+/// Conservatively determine whether a PowerShell or Linux bash script is strictly read-only.
 ///
-/// Any match against `BANNED_PATTERNS` or `WRITE_MUTATION_PATTERNS` marks the script
-/// as NOT read-only (an LLM can never downgrade a static write match back to read-only).
+/// Any match against `BANNED_PATTERNS`, `LINUX_BANNED_PATTERNS`, `EXTERNAL_EXPOSURE_PATTERNS`,
+/// `WRITE_MUTATION_PATTERNS`, `LINUX_WRITE_MUTATION_PATTERNS`, or inline backtick obfuscation
+/// marks the script as NOT read-only (an LLM can never downgrade a static match back to read-only).
 pub fn classify_script_read_only(script: &str) -> StaticReadOnlyCheck {
     if script.trim().is_empty() {
         return StaticReadOnlyCheck {
-            is_read_only: true,
-            write_reasons: Vec::new(),
+            is_read_only: false,
+            write_reasons: vec!["Empty script treated conservatively as non-read-only".to_string()],
         };
     }
 
@@ -144,25 +256,31 @@ pub fn classify_script_read_only(script: &str) -> StaticReadOnlyCheck {
     }
 
     let guard = compiled();
-    let matches = guard.write_set.matches(script);
-    if !matches.matched_any() {
-        return StaticReadOnlyCheck {
-            is_read_only: true,
-            write_reasons: Vec::new(),
-        };
+    let normalized = normalize_for_guardrail_scan(script);
+    let mut write_reasons = Vec::new();
+
+    if guard.backtick_obf_re.is_match(script) {
+        write_reasons.push("Detected inline backtick obfuscation pattern".to_string());
     }
 
-    let mut write_reasons = Vec::new();
-    for idx in matches.into_iter() {
-        let snippet = guard.write_regexes[idx]
-            .find(script)
-            .map(|m| m.as_str().trim())
-            .unwrap_or("");
-        write_reasons.push(format!("Detected write/exec indicator `{snippet}`"));
+    let exposure = classify_external_exposure(script);
+    if exposure.opens_external_surface {
+        write_reasons.extend(exposure.reasons);
+    }
+
+    let matches = guard.write_set.matches(&normalized);
+    if matches.matched_any() {
+        for idx in matches.into_iter() {
+            let snippet = guard.write_regexes[idx]
+                .find(&normalized)
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            write_reasons.push(format!("Detected write/exec indicator `{snippet}`"));
+        }
     }
 
     StaticReadOnlyCheck {
-        is_read_only: false,
+        is_read_only: write_reasons.is_empty(),
         write_reasons,
     }
 }
@@ -197,8 +315,9 @@ pub fn check_script_guardrails(script: Option<&str>) -> GuardrailResult {
         }
     };
 
+    let normalized = normalize_for_guardrail_scan(text);
     let guard = compiled();
-    let matches = guard.set.matches(text);
+    let matches = guard.set.matches(&normalized);
     if !matches.matched_any() {
         return GuardrailResult {
             allowed: true,
@@ -213,7 +332,7 @@ pub fn check_script_guardrails(script: Option<&str>) -> GuardrailResult {
         let pattern_str = guard.banned_patterns[idx];
         matched_patterns.push(pattern_str.to_string());
         let snippet = guard.regexes[idx]
-            .find(text)
+            .find(&normalized)
             .map(|m| m.as_str().trim())
             .unwrap_or("");
         violations.push(format!(

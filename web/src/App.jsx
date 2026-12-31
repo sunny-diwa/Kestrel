@@ -54,6 +54,7 @@ export function App() {
   const [approvalMode, setApprovalMode] = useState('read_auto_write_approval');
   const [pendingApprovals, setPendingApprovals] = useState([]);
   const [approvalHistory, setApprovalHistory] = useState([]);
+  const [openExposures, setOpenExposures] = useState([]);
   const approvalModeRef = useRef('read_auto_write_approval');
 
   // Workbench state
@@ -130,6 +131,9 @@ export function App() {
           break;
         case 'command_approval_history_data':
           if (Array.isArray(p.entries)) setApprovalHistory(p.entries);
+          break;
+        case 'open_exposures_data':
+          if (Array.isArray(p.exposures)) setOpenExposures(p.exposures);
           break;
         case 'status_change':
           if (p.status) setAgentStatus(p.status);
@@ -702,6 +706,14 @@ export function App() {
               onSetApprovalMode={handleSetApprovalMode}
               pendingApprovals={pendingApprovals}
               approvalHistory={approvalHistory}
+              openExposures={openExposures}
+              onCloseExposure={(exposureId) => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('close_exposure', { exposure_id: exposureId });
+                } else {
+                  setOpenExposures((prev) => prev.filter((e) => e.exposure_id !== exposureId));
+                }
+              }}
               onApprovalDecision={handleApprovalDecision}
               onSendMessage={handleSendMessage}
               onStartDiagnostic={handleStartDiagnostic}

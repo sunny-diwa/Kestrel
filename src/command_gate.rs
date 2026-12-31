@@ -13,15 +13,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
-use crate::guardrails::{check_script_guardrails, classify_script_read_only};
+use crate::guardrails::{
+    check_script_guardrails, classify_external_exposure, classify_script_read_only,
+};
 use crate::llm_factory::{invoke_structured_json, ChatClient};
+
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
 
 /// Bundled fallback Windows rules file compiled into the binary.
 pub const BUNDLED_COMMAND_RULES: &str = include_str!("../config/command_rules.md");
@@ -125,6 +129,7 @@ impl CommandKind {
 pub enum SecondPassVerdict {
     VerifiedReadOnly,
     FlaggedWrite,
+    ExternalExposure,
     UncertainFailClosed,
     StaticWriteDetected,
     StaticBanned,
@@ -135,6 +140,7 @@ impl SecondPassVerdict {
         match self {
             Self::VerifiedReadOnly => "verified_read_only",
             Self::FlaggedWrite => "flagged_write",
+            Self::ExternalExposure => "external_exposure",
             Self::UncertainFailClosed => "uncertain_fail_closed",
             Self::StaticWriteDetected => "static_write_detected",
             Self::StaticBanned => "static_banned",
@@ -156,9 +162,19 @@ struct SecondPassLlmResponse {
     side_effects: Vec<String>,
     #[serde(default)]
     concerns: Vec<String>,
+    #[serde(default)]
+    opens_external_surface: bool,
+    #[serde(default)]
+    is_last_resort: bool,
+    #[serde(default)]
+    why_no_safer_alternative: String,
+    #[serde(default)]
+    exposure_scope: String,
+    #[serde(default)]
+    reclose_commands: Vec<String>,
 }
 
-/// Full security verification and explanation report for one exact PowerShell script.
+/// Full security verification and explanation report for one exact script.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandGateAssessment {
     pub node: String,
@@ -174,10 +190,41 @@ pub struct CommandGateAssessment {
     #[serde(default)]
     pub explanation_source: String, // "second_pass_llm" | "fallback" | "guardrail"
     pub side_effects: Vec<String>,
+    #[serde(default)]
+    pub opens_external_surface: bool,
+    #[serde(default)]
+    pub exposure_reasons: Vec<String>,
+    #[serde(default)]
+    pub is_last_resort: bool,
+    #[serde(default)]
+    pub why_no_safer_alternative: String,
+    #[serde(default)]
+    pub exposure_scope: String,
+    #[serde(default)]
+    pub reclose_commands: Vec<String>,
     pub blocked: bool,
     pub block_reason: Option<String>,
     pub requires_approval: bool,
 }
+
+/// Persisted record of a port/firewall/remote-access exposure that MUST be closed after use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenExposureRecord {
+    pub exposure_id: String,
+    pub thread_id: String,
+    pub node: String,
+    pub command: String,
+    pub exposure_scope: String,
+    pub why_no_safer_alternative: String,
+    pub reclose_commands: Vec<String>,
+    pub status: String, // "open" | "closed" | "failed"
+    pub notes: String,
+    pub created_at_ms: i64,
+    pub closed_at_ms: Option<i64>,
+}
+
+pub type ApprovalExposureCallback =
+    Arc<dyn Fn(OpenExposureRecord) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Payload emitted to the UI when explicit user approval is required.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,28 +355,43 @@ pub async fn verify_and_explain_command(
             explanation: "Blocked outright by static safety guardrails due to catastrophic command pattern.".to_string(),
             explanation_source: "guardrail".to_string(),
             side_effects: vec!["Potentially destructive system operation (blocked).".to_string()],
+            opens_external_surface: false,
+            exposure_reasons: Vec::new(),
+            is_last_resort: false,
+            why_no_safer_alternative: String::new(),
+            exposure_scope: String::new(),
+            reclose_commands: Vec::new(),
             blocked: true,
             block_reason: Some(guardrail.violations.join("; ")),
             requires_approval: false,
         };
     }
 
-    // Gate 2: Conservative static read-only vs. write classifier.
+    // Gate 2: Conservative static read-only / write / external-exposure classifier.
     let static_check = classify_script_read_only(script);
+    let static_exposure = classify_external_exposure(script);
 
-    // Gate 3: Independent second-pass LLM chat (paranoid read-only verification + plain-English explanation).
+    // Gate 3: Independent second-pass LLM chat (paranoid verification + plain-English explanation + exposure plan).
     let mut second_pass_checked = false;
     let mut second_pass_verdict;
     let mut second_pass_concerns = Vec::new();
     let mut explanation = String::new();
     let mut explanation_source = String::new();
     let mut side_effects = Vec::new();
-    let mut risk_level = if static_check.is_read_only {
+    let mut opens_external_surface = static_exposure.opens_external_surface;
+    let exposure_reasons = static_exposure.reasons.clone();
+    let mut is_last_resort = false;
+    let mut why_no_safer_alternative = String::new();
+    let mut exposure_scope = String::new();
+    let mut reclose_commands = Vec::new();
+    let mut risk_level = if static_exposure.opens_external_surface {
+        "critical".to_string()
+    } else if static_check.is_read_only {
         "low".to_string()
     } else {
         "medium".to_string()
     };
-    let mut effective_kind = if static_check.is_read_only {
+    let mut effective_kind = if static_check.is_read_only && !static_exposure.opens_external_surface {
         CommandKind::Read
     } else {
         CommandKind::Write
@@ -343,15 +405,25 @@ pub async fn verify_and_explain_command(
         } else {
             "Linux bash shell"
         };
-        let system_prompt = if static_check.is_read_only {
+        let system_prompt = if static_exposure.opens_external_surface {
+            format!(
+                "You are an INDEPENDENT paranoid {shell_label} security verifier. \
+                 Static analysis flagged this script as OPENING AN EXTERNAL ATTACK SURFACE / PORT / FIREWALL / \
+                 REMOTE-ACCESS / DEFENSE-WEAKENING change. You MUST set is_read_only=false, opens_external_surface=true, \
+                 and risk_level=\"critical\". Evaluate whether this is genuinely the last resort (is_last_resort=true/false), \
+                 explain why_no_safer_alternative exists, state the exact exposure_scope, and provide concrete \
+                 reclose_commands to immediately close the port / restore firewall / stop the service afterward. \
+                 Also write a plain-English explanation.\n\n=== COMMAND RULES ===\n{rules}"
+            )
+        } else if static_check.is_read_only {
             format!(
                 "You are an INDEPENDENT paranoid {shell_label} security verifier. \
                  DO NOT trust any claim that this script is read-only. Inspect every token, alias, \
                  pipeline, redirection, command substitution, .NET/COM/WMI call, or privileged utility. \
                  If ANY part can write files, edit config/registry, change services/processes/network/drivers/packages, \
-                 download payloads, execute secondary programs, or exfiltrate data — OR if you are not 100% certain — \
-                 set is_read_only=false. Also write a clear plain-English description of exactly what the command will do \
-                 and flag any violation of the RULE file below (such as unverified aliases or guessed commands).\n\n\
+                 open ports/firewalls, download payloads, execute secondary programs, or exfiltrate data — OR if you are \
+                 not 100% certain — set is_read_only=false. Set opens_external_surface=true if it opens ports or weakens \
+                 defenses, and include concrete reclose_commands. Write a clear plain-English description.\n\n\
                  === COMMAND RULES ===\n{rules}"
             )
         } else {
@@ -359,15 +431,16 @@ pub async fn verify_and_explain_command(
                 "You are a {shell_label} security explainer. This command was already flagged as WRITE/MUTATING \
                  by static analysis, so you MUST return is_read_only=false. Write a clear, concise plain-English \
                  description of exactly what this command will do, list every concrete side effect (files, config/registry, \
-                 services, network, drivers, packages), note any safety concerns or RULE file violations, and assign risk_level.\n\n\
-                 === COMMAND RULES ===\n{rules}"
+                 services, network, drivers, packages), set opens_external_surface=true if it opens ports or weakens \
+                 firewalls/defenses (with why_no_safer_alternative, exposure_scope, and reclose_commands), note concerns, \
+                 and assign risk_level.\n\n=== COMMAND RULES ===\n{rules}"
             )
         };
         let user_prompt = format!(
-            "Workflow node: {node}\nShell: {shell_label}\nStatic write indicators: {:?}\nExact script to inspect:\n{script}",
-            static_check.write_reasons
+            "Workflow node: {node}\nShell: {shell_label}\nStatic write indicators: {:?}\nStatic exposure indicators: {:?}\nExact script to inspect:\n{script}",
+            static_check.write_reasons, static_exposure.reasons
         );
-        let schema_hint = r#"{"is_read_only": false, "confidence": "high", "risk_level": "low", "explanation": "Plain-English summary of exactly what this command will do.", "side_effects": ["..."], "concerns": ["..."]}"#;
+        let schema_hint = r#"{"is_read_only": false, "confidence": "high", "risk_level": "low", "explanation": "Plain-English summary.", "side_effects": ["..."], "concerns": ["..."], "opens_external_surface": false, "is_last_resort": false, "why_no_safer_alternative": "", "exposure_scope": "", "reclose_commands": []}"#;
 
         match invoke_structured_json::<SecondPassLlmResponse>(
             client,
@@ -386,8 +459,22 @@ pub async fn verify_and_explain_command(
                 }
                 side_effects = resp.side_effects;
                 second_pass_concerns = resp.concerns;
+                opens_external_surface |= resp.opens_external_surface;
+                is_last_resort = resp.is_last_resort;
+                why_no_safer_alternative = resp.why_no_safer_alternative.trim().to_string();
+                exposure_scope = resp.exposure_scope.trim().to_string();
+                reclose_commands = resp
+                    .reclose_commands
+                    .into_iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
 
-                if !static_check.is_read_only {
+                if opens_external_surface {
+                    effective_kind = CommandKind::Write;
+                    second_pass_verdict = SecondPassVerdict::ExternalExposure;
+                    risk_level = "critical".to_string();
+                } else if !static_check.is_read_only {
                     // Static check ALWAYS wins over LLM — never downgrade write to read.
                     effective_kind = CommandKind::Write;
                     second_pass_verdict = SecondPassVerdict::StaticWriteDetected;
@@ -434,20 +521,31 @@ pub async fn verify_and_explain_command(
             Err(e) => {
                 // Fail-closed conservative behavior: if 2nd pass fails/errors, require user approval!
                 effective_kind = CommandKind::Write;
-                second_pass_verdict = if static_check.is_read_only {
+                second_pass_verdict = if opens_external_surface {
+                    SecondPassVerdict::ExternalExposure
+                } else if static_check.is_read_only {
                     SecondPassVerdict::UncertainFailClosed
                 } else {
                     SecondPassVerdict::StaticWriteDetected
                 };
-                risk_level = "medium".to_string();
+                risk_level = if opens_external_surface {
+                    "critical".to_string()
+                } else {
+                    "medium".to_string()
+                };
                 second_pass_concerns.push(format!(
                     "Independent 2nd LLM verification failed ({e}); failing closed and requiring approval."
                 ));
             }
         }
-    } else {
-        // Deterministic offline / mock-mode classification & explanation.
-        if static_check.is_read_only {
+    } else if mock_mode {
+        // Explicit mock mode only: deterministic offline classification & explanation.
+        if opens_external_surface {
+            effective_kind = CommandKind::Write;
+            second_pass_verdict = SecondPassVerdict::ExternalExposure;
+            risk_level = "critical".to_string();
+            second_pass_concerns = static_exposure.reasons.clone();
+        } else if static_check.is_read_only {
             second_pass_checked = true;
             effective_kind = CommandKind::Read;
             second_pass_verdict = SecondPassVerdict::VerifiedReadOnly;
@@ -458,6 +556,24 @@ pub async fn verify_and_explain_command(
             risk_level = "medium".to_string();
             second_pass_concerns = static_check.write_reasons.clone();
         }
+    } else {
+        // CRITICAL FAIL-CLOSED: Non-mock mode with NO LLM client MUST NEVER auto-run as verified read-only!
+        second_pass_checked = false;
+        effective_kind = CommandKind::Write;
+        second_pass_verdict = if opens_external_surface {
+            SecondPassVerdict::ExternalExposure
+        } else {
+            SecondPassVerdict::UncertainFailClosed
+        };
+        risk_level = if opens_external_surface {
+            "critical".to_string()
+        } else {
+            "medium".to_string()
+        };
+        second_pass_concerns.push(
+            "No independent 2nd verify LLM client is configured; failing closed and requiring explicit user approval."
+                .to_string(),
+        );
     }
 
     if explanation.is_empty() {
@@ -470,10 +586,38 @@ pub async fn verify_and_explain_command(
         }
     }
 
-    // Gate 4: Policy decision based on user-selected ApprovalMode.
-    let requires_approval = match approval_mode {
-        ApprovalMode::AskEveryCommand => true,
-        ApprovalMode::ReadAutoWriteApproval => effective_kind != CommandKind::Read,
+    // Hard exposure invariant: NEVER allow an external-exposure command to run without
+    // last-resort justification AND concrete paired re-close commands!
+    let mut blocked = false;
+    let mut block_reason = None;
+    if opens_external_surface {
+        let missing_reclose = reclose_commands.is_empty();
+        let missing_last_resort = !is_last_resort || why_no_safer_alternative.is_empty();
+        if missing_reclose || missing_last_resort {
+            blocked = true;
+            let mut errs = Vec::new();
+            if missing_last_resort {
+                errs.push("External exposure command was not verified as last resort with a justification explaining why no safer alternative exists.");
+            }
+            if missing_reclose {
+                errs.push("External exposure command is missing mandatory paired reclose_commands to close the port/restore defenses afterward.");
+            }
+            let joined = errs.join(" ");
+            second_pass_concerns.push(joined.clone());
+            block_reason = Some(joined);
+        }
+    }
+
+    // Gate 4: Policy decision based on user-selected ApprovalMode (exposure ALWAYS requires approval).
+    let requires_approval = if blocked {
+        false
+    } else if opens_external_surface {
+        true
+    } else {
+        match approval_mode {
+            ApprovalMode::AskEveryCommand => true,
+            ApprovalMode::ReadAutoWriteApproval => effective_kind != CommandKind::Read,
+        }
     };
 
     CommandGateAssessment {
@@ -489,19 +633,32 @@ pub async fn verify_and_explain_command(
         explanation,
         explanation_source,
         side_effects,
-        blocked: false,
-        block_reason: None,
+        opens_external_surface,
+        exposure_reasons,
+        is_last_resort,
+        why_no_safer_alternative,
+        exposure_scope,
+        reclose_commands,
+        blocked,
+        block_reason,
         requires_approval,
     }
+}
+
+struct PendingApprovalEntry {
+    tx: oneshot::Sender<CommandApprovalDecision>,
+    request: CommandApprovalRequest,
 }
 
 /// Async human-in-the-loop approval coordinator shared between `FixAIServer` and `GraphRunner`.
 #[derive(Clone)]
 pub struct CommandApprovalGate {
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<CommandApprovalDecision>>>>,
+    pending: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
     on_request: Option<ApprovalRequestCallback>,
     on_audit: Option<ApprovalAuditCallback>,
+    on_exposure: Arc<Mutex<Option<ApprovalExposureCallback>>>,
     mode: Arc<Mutex<ApprovalMode>>,
+    approval_timeout: Duration,
 }
 
 impl CommandApprovalGate {
@@ -514,8 +671,25 @@ impl CommandApprovalGate {
             pending: Arc::new(Mutex::new(HashMap::new())),
             on_request,
             on_audit,
+            on_exposure: Arc::new(Mutex::new(None)),
             mode: Arc::new(Mutex::new(initial_mode)),
+            approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
         }
+    }
+
+    pub async fn set_exposure_callback(&self, cb: ApprovalExposureCallback) {
+        *self.on_exposure.lock().await = Some(cb);
+    }
+
+    pub async fn record_exposure(&self, record: OpenExposureRecord) {
+        if let Some(cb) = self.on_exposure.lock().await.as_ref().cloned() {
+            cb(record).await;
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
     }
 
     pub async fn mode(&self) -> ApprovalMode {
@@ -526,6 +700,12 @@ impl CommandApprovalGate {
         *self.mode.lock().await = mode;
     }
 
+    /// Return currently pending requests so newly connected/reloaded UI clients stay in sync.
+    pub async fn pending_requests(&self) -> Vec<CommandApprovalRequest> {
+        let guard = self.pending.lock().await;
+        guard.values().map(|e| e.request.clone()).collect()
+    }
+
     /// Record an audit event via the optional persistence callback.
     pub async fn record_audit(&self, entry: CommandApprovalLogEntry) {
         if let Some(cb) = &self.on_audit {
@@ -533,7 +713,7 @@ impl CommandApprovalGate {
         }
     }
 
-    /// Emit a `CommandApprovalRequest` and suspend until the user approves, denies, or cancels.
+    /// Emit a `CommandApprovalRequest` and suspend until the user approves, denies, cancels, or times out.
     pub async fn request_approval(
         &self,
         thread_id: &str,
@@ -568,11 +748,6 @@ impl CommandApprovalGate {
         };
 
         let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().await;
-            guard.insert(approval_id.clone(), tx);
-        }
-
         let req = CommandApprovalRequest {
             approval_id: approval_id.clone(),
             thread_id: thread_id.to_string(),
@@ -580,12 +755,36 @@ impl CommandApprovalGate {
             assessment: assessment.clone(),
             timestamp_unix_ms: ts,
         };
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(
+                approval_id.clone(),
+                PendingApprovalEntry {
+                    tx,
+                    request: req.clone(),
+                },
+            );
+        }
+
         on_req(req).await;
 
-        let decision = rx.await.unwrap_or_else(|_| CommandApprovalDecision {
-            approved: false,
-            reason: "Approval request cancelled or timed out.".to_string(),
-        });
+        let decision = match tokio::time::timeout(self.approval_timeout, rx).await {
+            Ok(Ok(d)) => d,
+            Ok(Err(_)) => CommandApprovalDecision {
+                approved: false,
+                reason: "Approval request cancelled.".to_string(),
+            },
+            Err(_) => {
+                self.pending.lock().await.remove(&approval_id);
+                CommandApprovalDecision {
+                    approved: false,
+                    reason: format!(
+                        "Approval request timed out after {}s; failing closed.",
+                        self.approval_timeout.as_secs()
+                    ),
+                }
+            }
+        };
 
         self.record_audit(CommandApprovalLogEntry {
             approval_id,
@@ -608,25 +807,25 @@ impl CommandApprovalGate {
 
     /// Deliver a user's approval/denial decision to the suspended node.
     pub async fn respond(&self, approval_id: &str, decision: CommandApprovalDecision) -> bool {
-        let tx = {
+        let entry = {
             let mut guard = self.pending.lock().await;
             guard.remove(approval_id)
         };
-        if let Some(sender) = tx {
-            sender.send(decision).is_ok()
+        if let Some(pending) = entry {
+            pending.tx.send(decision).is_ok()
         } else {
             false
         }
     }
 
-    /// Deny and release all pending approval waiters (used on stop/shutdown).
+    /// Deny and release all pending approval waiters (used on stop/shutdown/new session).
     pub async fn cancel_all(&self) {
         let waiters: Vec<_> = {
             let mut guard = self.pending.lock().await;
             guard.drain().collect()
         };
-        for (_, tx) in waiters {
-            let _ = tx.send(CommandApprovalDecision {
+        for (_, pending) in waiters {
+            let _ = pending.tx.send(CommandApprovalDecision {
                 approved: false,
                 reason: "Session stopped or server shut down.".to_string(),
             });

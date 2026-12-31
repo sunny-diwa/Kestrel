@@ -250,6 +250,7 @@ impl ModelsDevManager {
         fetch_timeout: Duration,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .https_only(true)
             .timeout(fetch_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -354,7 +355,14 @@ impl ModelsDevManager {
         if !resp.status().is_success() {
             return None;
         }
-        let val: Value = resp.json().await.ok()?;
+        if resp.content_length().unwrap_or(0) > 15 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.len() > 15 * 1024 * 1024 {
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
         if val.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
             Some(val)
         } else {

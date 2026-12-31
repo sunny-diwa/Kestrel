@@ -64,3 +64,15 @@ Never generate, recommend, or attempt to bypass static blocks for:
    - `read_auto_write_approval` *(default)*: Auto-run only double-verified read-only commands; require explicit user approval for every write or uncertain command.
    - `ask_every_command`: Require explicit user approval for every single read-only and write command.
 6. Every evaluated command and decision is recorded in the SQLite `command_approval_log`.
+
+---
+
+## 6. External Attack Surface / Port-Opening Policy (Last Resort Only)
+
+- **NEVER** open inbound ports, disable firewalls (`ufw disable`, `iptables -F`, `iptables -P INPUT ACCEPT`, `nft flush ruleset`, `firewall-cmd --set-default-zone=trusted`, stopping `ufw`/`firewalld`/`nftables`), enable remote access services (`ssh`/`sshd`, `xrdp`, `smbd`, `nfs-server`, `vsftpd`, `telnetd`, `vncserver`), weaken `sshd_config` (`PermitRootLogin yes`, `PasswordAuthentication yes`, `GatewayPorts yes`), launch ad-hoc listeners (`python3 -m http.server`, `php -S 0.0.0.0`, `nc -l`, `socat TCP-LISTEN`), start tunnels (`ssh -R`, `ngrok`, `cloudflared`, `tailscale funnel`), run `docker run --network host|--privileged|-p 0.0.0.0:...`, enable `ip_forward`/`route_localnet`, or disable SELinux/AppArmor (`setenforce 0`, `aa-disable`) unless it is proven to be the **only viable way** to fix the issue.
+- If exposure is truly unavoidable:
+  1. Restrict scope tightly (bind `127.0.0.1`, single port, minimal interface/IP scope, shortest duration).
+  2. Explicitly document **`why_no_safer_alternative`** (verified by the independent 2nd verify agent).
+  3. **Always provide exact paired `reclose_commands`** (e.g., `ufw delete allow ...`, `iptables -D ...`, `systemctl stop sshd`, `setenforce 1`) to close the port and re-harden immediately after use.
+  4. Commands that open external exposure **cannot** run without concrete `reclose_commands` and explicit user approval, even in `read_auto_write_approval` mode.
+

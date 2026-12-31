@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 use crate::command_gate::{
     load_active_command_rules, verify_and_explain_command, CommandApprovalGate,
-    CommandApprovalLogEntry,
+    CommandApprovalLogEntry, OpenExposureRecord,
 };
 use crate::credentials::get_api_key;
 use crate::db::get_program_data_dir;
@@ -22,10 +22,10 @@ use crate::hardware::{detect_hardware, HardwareInfo};
 use crate::llm_factory::{invoke_structured_json, tavily_search, ChatClient};
 use crate::offline_manifest_verifier::compute_file_sha256;
 use crate::runner::{
-    build_shell_command, get_session_dir, restrict_administrators_acl,
-    run_phase_with_lock_retry, run_phase_with_watchdog, run_tier2_health_gate_and_rollback,
-    PhaseJournal, PhaseResult, SubprocessExecutor, DEFAULT_PHASE_TIMEOUT_SECONDS,
-    PS_TRANSIENT_LOCK_HELPER, TRANSIENT_LOCK_BACKOFF_SECONDS,
+    build_shell_command, build_tier2_health_check_script, get_session_dir,
+    restrict_administrators_acl, run_phase_with_lock_retry, run_phase_with_watchdog,
+    run_tier2_health_gate_and_rollback, PhaseJournal, PhaseResult, SubprocessExecutor,
+    DEFAULT_PHASE_TIMEOUT_SECONDS, PS_TRANSIENT_LOCK_HELPER, TRANSIENT_LOCK_BACKOFF_SECONDS,
 };
 use crate::state::{
     build_security_auditor_inputs, Evidence, HypothesisPhase, TroubleshooterState, WebSearch,
@@ -161,6 +161,11 @@ async fn authorize_command_execution(
     deps: &RuntimeDependencies,
 ) -> Result<(), String> {
     let Some(gate) = &deps.approval_gate else {
+        if !deps.mock_mode {
+            tracing::warn!(
+                "authorize_command_execution invoked on node `{node}` without an approval_gate in non-mock mode"
+            );
+        }
         let g = check_script_guardrails(Some(script));
         if !g.allowed {
             return Err(g.violations.join("; "));
@@ -220,8 +225,25 @@ async fn authorize_command_execution(
         return Ok(());
     }
 
-    let decision = gate.request_approval(thread_id, assessment).await;
+    let decision = gate.request_approval(thread_id, assessment.clone()).await;
     if decision.approved {
+        if assessment.opens_external_surface {
+            let exp_id = format!("exp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+            gate.record_exposure(OpenExposureRecord {
+                exposure_id: exp_id,
+                thread_id: thread_id.to_string(),
+                node: assessment.node,
+                command: assessment.command,
+                exposure_scope: assessment.exposure_scope,
+                why_no_safer_alternative: assessment.why_no_safer_alternative,
+                reclose_commands: assessment.reclose_commands,
+                status: "open".to_string(),
+                notes: "Temporary exposure approved for execution; close immediately after use.".to_string(),
+                created_at_ms: gate_now_unix_ms(),
+                closed_at_ms: None,
+            })
+            .await;
+        }
         Ok(())
     } else {
         Err(if decision.reason.trim().is_empty() {
@@ -398,20 +420,15 @@ pub fn split_script_into_phases(
         }
         let defs_only = parts.join("\n");
         if use_phase_txt_wrapper {
-            if let Some(sdir) = session_dir {
-                let phase_txt = sdir.join("phase.txt").to_string_lossy().replace('\'', "''");
-                return blocks
-                    .iter()
-                    .map(|_| {
-                        format!(
-                            "$ErrorActionPreference = 'Stop'\n{PS_TRANSIENT_LOCK_HELPER}\n{defs_only}\n\
-                             $__phaseInfo = Get-Content -Path '{phase_txt}' -Raw | ConvertFrom-Json\n\
-                             $__phaseNum = [int]$__phaseInfo.phase\n\
-                             & \"Invoke-Phase$__phaseNum\""
-                        )
-                    })
-                    .collect();
-            }
+            let _ = session_dir;
+            return blocks
+                .iter()
+                .map(|(num, _, _)| {
+                    format!(
+                        "$ErrorActionPreference = 'Stop'\n{PS_TRANSIENT_LOCK_HELPER}\n{defs_only}\nInvoke-Phase{num}"
+                    )
+                })
+                .collect();
         }
         return blocks
             .iter()
@@ -890,20 +907,27 @@ pub async fn run_evidence_subgraph(
     if !guardrail.allowed {
         ev.security_issues = Some(guardrail.violations.join("; "));
     } else if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        if let Ok(decision) = invoke_structured_json::<SecurityAuditDecision>(
+        match invoke_structured_json::<SecurityAuditDecision>(
             llm.as_ref(),
-            "You audit read-only PowerShell diagnostic scripts. Reject any state mutation or unsafe command.",
+            "You audit read-only diagnostic scripts. Reject any state mutation, port-opening, or unsafe command.",
             &format!("Script:\n{}", ev.code),
             r#"{"approved": true, "feedback": "", "rollback_tier": "surgical"}"#,
         )
         .await
         {
-            if !decision.approved {
-                ev.security_issues = Some(if decision.feedback.is_empty() {
-                    "Evidence script rejected by security audit".to_string()
-                } else {
-                    decision.feedback
-                });
+            Ok(decision) => {
+                if !decision.approved {
+                    ev.security_issues = Some(if decision.feedback.is_empty() {
+                        "Evidence script rejected by security audit".to_string()
+                    } else {
+                        decision.feedback
+                    });
+                }
+            }
+            Err(e) => {
+                ev.security_issues = Some(format!(
+                    "Evidence security audit failed ({e}); failing closed."
+                ));
             }
         }
     }
@@ -1342,11 +1366,11 @@ pub async fn node_security_auditor(
     let mut tier = classify_rollback_tier(Some(ps_code)).to_string();
 
     if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        if let Ok(decision) = invoke_structured_json::<SecurityAuditDecision>(
+        match invoke_structured_json::<SecurityAuditDecision>(
             llm.as_ref(),
             "You are FixAI's security auditor. Evaluate strictly on security, unauthorized persistence, \
-             privilege escalation, and target validity. Classify rollback_tier as 'surgical', \
-             'network_watchdog', or 'servicing_reboot'.",
+             privilege escalation, external exposure/open ports (reject unless last resort with paired re-close steps), \
+             and target validity. Classify rollback_tier as 'surgical', 'network_watchdog', or 'servicing_reboot'.",
             &format!(
                 "Target OS: {}\nKnown system facts: {:?}\nScript:\n{ps_code}",
                 audit_inputs.os_name, audit_inputs.user_facts
@@ -1355,12 +1379,35 @@ pub async fn node_security_auditor(
         )
         .await
         {
-            if !decision.approved {
-                let feedback = if decision.feedback.is_empty() {
-                    "Rejected by security auditor".to_string()
-                } else {
-                    decision.feedback
-                };
+            Ok(decision) => {
+                if !decision.approved {
+                    let feedback = if decision.feedback.is_empty() {
+                        "Rejected by security auditor".to_string()
+                    } else {
+                        decision.feedback
+                    };
+                    state.security_verdict = Some("rejected".to_string());
+                    state.security_feedback = Some(feedback.clone());
+                    state.security_retries += 1;
+                    state.ready_to_pause = true;
+                    state.paused_node = Some("security_auditor".to_string());
+                    return json!({
+                        "security_verdict": "rejected",
+                        "security_feedback": feedback,
+                        "security_retries": state.security_retries,
+                        "ready_to_pause": true,
+                        "paused_node": "security_auditor"
+                    });
+                }
+                if matches!(
+                    decision.rollback_tier.as_str(),
+                    "surgical" | "network_watchdog" | "servicing_reboot"
+                ) {
+                    tier = decision.rollback_tier;
+                }
+            }
+            Err(e) => {
+                let feedback = format!("Security auditor failed ({e}); failing closed.");
                 state.security_verdict = Some("rejected".to_string());
                 state.security_feedback = Some(feedback.clone());
                 state.security_retries += 1;
@@ -1373,12 +1420,6 @@ pub async fn node_security_auditor(
                     "ready_to_pause": true,
                     "paused_node": "security_auditor"
                 });
-            }
-            if matches!(
-                decision.rollback_tier.as_str(),
-                "surgical" | "network_watchdog" | "servicing_reboot"
-            ) {
-                tier = decision.rollback_tier;
             }
         }
     }
@@ -1515,9 +1556,9 @@ pub async fn node_rollback_info_security_auditor(
     if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         if !capture_script.is_empty() {
             let audit_inputs = build_security_auditor_inputs(state, Some(&capture_script));
-            if let Ok(decision) = invoke_structured_json::<SecurityAuditDecision>(
+            match invoke_structured_json::<SecurityAuditDecision>(
                 llm.as_ref(),
-                "Audit this pre-repair snapshot capture script for harmful side effects.",
+                "Audit this pre-repair snapshot capture script for harmful side effects or external exposure.",
                 &format!(
                     "OS: {}\nFacts: {:?}\nScript:\n{capture_script}",
                     audit_inputs.os_name, audit_inputs.user_facts
@@ -1526,12 +1567,29 @@ pub async fn node_rollback_info_security_auditor(
             )
             .await
             {
-                if !decision.approved {
-                    let fb = if decision.feedback.is_empty() {
-                        "Snapshot script rejected".to_string()
-                    } else {
-                        decision.feedback
-                    };
+                Ok(decision) => {
+                    if !decision.approved {
+                        let fb = if decision.feedback.is_empty() {
+                            "Snapshot script rejected".to_string()
+                        } else {
+                            decision.feedback
+                        };
+                        state.rollback_info_retries += 1;
+                        state.security_verdict = Some("rejected".to_string());
+                        state.security_feedback = Some(fb.clone());
+                        state.ready_to_pause = true;
+                        state.paused_node = Some("rollback_info_security_auditor".to_string());
+                        return json!({
+                            "rollback_info_retries": state.rollback_info_retries,
+                            "security_verdict": "rejected",
+                            "security_feedback": fb,
+                            "ready_to_pause": true,
+                            "paused_node": "rollback_info_security_auditor"
+                        });
+                    }
+                }
+                Err(e) => {
+                    let fb = format!("Snapshot security audit failed ({e}); failing closed.");
                     state.rollback_info_retries += 1;
                     state.security_verdict = Some("rejected".to_string());
                     state.security_feedback = Some(fb.clone());
@@ -1813,9 +1871,9 @@ pub async fn node_rollback_security_auditor(
 
     if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         let audit_inputs = build_security_auditor_inputs(state, Some(&rb_code));
-        if let Ok(decision) = invoke_structured_json::<SecurityAuditDecision>(
+        match invoke_structured_json::<SecurityAuditDecision>(
             llm.as_ref(),
-            "Audit this rollback script for safety and correctness.",
+            "Audit this rollback script for safety, correctness, and zero unnecessary exposure.",
             &format!(
                 "OS: {}\nFacts: {:?}\nRollback:\n{rb_code}",
                 audit_inputs.os_name, audit_inputs.user_facts
@@ -1824,12 +1882,29 @@ pub async fn node_rollback_security_auditor(
         )
         .await
         {
-            if !decision.approved {
-                let fb = if decision.feedback.is_empty() {
-                    "Rollback script rejected".to_string()
-                } else {
-                    decision.feedback
-                };
+            Ok(decision) => {
+                if !decision.approved {
+                    let fb = if decision.feedback.is_empty() {
+                        "Rollback script rejected".to_string()
+                    } else {
+                        decision.feedback
+                    };
+                    state.rollback_security_passed = false;
+                    state.rollback_gen_retries += 1;
+                    state.security_feedback = Some(fb.clone());
+                    state.ready_to_pause = true;
+                    state.paused_node = Some("rollback_security_auditor".to_string());
+                    return json!({
+                        "rollback_security_passed": false,
+                        "rollback_gen_retries": state.rollback_gen_retries,
+                        "security_feedback": fb,
+                        "ready_to_pause": true,
+                        "paused_node": "rollback_security_auditor"
+                    });
+                }
+            }
+            Err(e) => {
+                let fb = format!("Rollback security audit failed ({e}); failing closed.");
                 state.rollback_security_passed = false;
                 state.rollback_gen_retries += 1;
                 state.security_feedback = Some(fb.clone());
@@ -1942,7 +2017,6 @@ pub async fn node_script_runner(
     for idx in start_phase..=total_phases {
         let mut phase_script = phase_scripts[idx - 1].clone();
         if use_wrapper {
-            let _ = journal.write_phase(idx, "RUNNING");
             if cfg!(windows) && !phase_script.contains("$ErrorActionPreference") {
                 phase_script = format!("$ErrorActionPreference = 'Stop'\n{phase_script}");
             } else if !cfg!(windows) && !phase_script.contains("set -e") {
@@ -1957,21 +2031,30 @@ pub async fn node_script_runner(
         )
         .await
         {
+            let before_any_phase = idx == 1 && start_phase == 1;
             all_stderr.push(reason.clone());
             last_result = Some(PhaseResult {
                 exit_code: 99,
                 stdout: all_stdout.join("\n"),
                 stderr: reason.clone(),
-                classification: "fatal".to_string(),
-                fatal: true,
+                classification: if before_any_phase {
+                    "denied".to_string()
+                } else {
+                    "fatal".to_string()
+                },
+                fatal: !before_any_phase,
                 retryable: false,
                 reboot_requested: false,
                 timed_out: false,
                 reason,
                 phase_index: idx,
                 duration_seconds: 0.0,
+                denied_by_user: true,
             });
             break;
+        }
+        if use_wrapper {
+            let _ = journal.write_phase(idx, "RUNNING");
         }
         let res = run_phase_with_lock_retry(
             build_shell_command(&phase_script),
@@ -1997,6 +2080,7 @@ pub async fn node_script_runner(
             reason: "Phase execution error".to_string(),
             phase_index: idx,
             duration_seconds: 0.0,
+            denied_by_user: false,
         });
 
         if !res.stdout.is_empty() {
@@ -2013,10 +2097,35 @@ pub async fn node_script_runner(
         }
 
         if state.rollback_tier == "network_watchdog" && exit_code == 0 {
+            let health_script = build_tier2_health_check_script();
+            if let Err(reason) = authorize_command_execution(
+                &state.thread_id,
+                "tier2_health_gate",
+                health_script,
+                deps,
+            )
+            .await
+            {
+                last_result = Some(PhaseResult {
+                    exit_code: 99,
+                    stdout: all_stdout.join("\n"),
+                    stderr: reason.clone(),
+                    classification: "denied".to_string(),
+                    fatal: false,
+                    retryable: false,
+                    reboot_requested: false,
+                    timed_out: false,
+                    reason,
+                    phase_index: idx,
+                    duration_seconds: 0.0,
+                    denied_by_user: true,
+                });
+                break;
+            }
             if let Ok((ok_health, health_res, rb_out)) = run_tier2_health_gate_and_rollback(
                 idx,
                 total_phases,
-                state.rollback_code.as_deref(),
+                None,
                 deps.phase_timeout.min(60.0),
                 Some(&session_dir),
                 exec.as_ref(),
@@ -2041,6 +2150,7 @@ pub async fn node_script_runner(
                         reason: "Tier 2 health check failed".to_string(),
                         phase_index: idx,
                         duration_seconds: health_res.duration_seconds,
+                        denied_by_user: false,
                     });
                     break;
                 }
@@ -2060,6 +2170,7 @@ pub async fn node_script_runner(
         reason: String::new(),
         phase_index: 1,
         duration_seconds: 0.0,
+        denied_by_user: false,
     }))
     .unwrap_or_else(|_| json!({"exit_code": 99, "fatal": true}));
 
@@ -2203,6 +2314,7 @@ pub async fn node_auto_rollback(
         reason: "Rollback execution error".to_string(),
         phase_index: 1,
         duration_seconds: 0.0,
+        denied_by_user: false,
     });
 
     let succeeded = res.exit_code == 0 && !res.fatal;
@@ -2356,7 +2468,7 @@ pub async fn node_verification_security_auditor(
     if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         if !verif_code.trim().is_empty() {
             let audit_inputs = build_security_auditor_inputs(state, Some(&verif_code));
-            if let Ok(decision) = invoke_structured_json::<SecurityAuditDecision>(
+            match invoke_structured_json::<SecurityAuditDecision>(
                 llm.as_ref(),
                 "Audit this read-only verification script for safety.",
                 &format!(
@@ -2367,12 +2479,29 @@ pub async fn node_verification_security_auditor(
             )
             .await
             {
-                if !decision.approved {
-                    let fb = if decision.feedback.is_empty() {
-                        "Verification script rejected".to_string()
-                    } else {
-                        decision.feedback
-                    };
+                Ok(decision) => {
+                    if !decision.approved {
+                        let fb = if decision.feedback.is_empty() {
+                            "Verification script rejected".to_string()
+                        } else {
+                            decision.feedback
+                        };
+                        state.verif_retries += 1;
+                        state.security_verdict = Some("rejected".to_string());
+                        state.security_feedback = Some(fb.clone());
+                        state.ready_to_pause = true;
+                        state.paused_node = Some("verification_security_auditor".to_string());
+                        return json!({
+                            "verif_retries": state.verif_retries,
+                            "security_verdict": "rejected",
+                            "security_feedback": fb,
+                            "ready_to_pause": true,
+                            "paused_node": "verification_security_auditor"
+                        });
+                    }
+                }
+                Err(e) => {
+                    let fb = format!("Verification security audit failed ({e}); failing closed.");
                     state.verif_retries += 1;
                     state.security_verdict = Some("rejected".to_string());
                     state.security_feedback = Some(fb.clone());
