@@ -1,4 +1,4 @@
-# FixAI — Rust Engine (`rust version/`)
+# Kestrel
 
 A ground-up native Rust rewrite of the FixAI (`iteration_2`) Python LangGraph diagnostic engine supporting **both Windows and Linux**, designed for dramatically faster startup, lower memory usage, single-pass security scanning, and zero Python/LangChain runtime overhead.
 
