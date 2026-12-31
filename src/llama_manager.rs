@@ -160,9 +160,25 @@ impl LlamaManager {
                 }
                 if matches!(
                     token.as_str(),
-                    "-c" | "--ctx-size" | "-ngl" | "--host" | "--port" | "--api-key" | "-m"
+                    "-c" | "--ctx-size" | "-ngl" | "--host" | "--port" | "--api-key" | "-m" | "-b" | "--bind"
                 ) {
                     skip_next = idx + 1 < extras.len();
+                    continue;
+                }
+                if [
+                    "-c=",
+                    "--ctx-size=",
+                    "-ngl=",
+                    "--host=",
+                    "--port=",
+                    "--api-key=",
+                    "-m=",
+                    "-b=",
+                    "--bind=",
+                ]
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+                {
                     continue;
                 }
                 cmd.push(token.clone());

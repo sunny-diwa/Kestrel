@@ -29,13 +29,13 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use crate::command_gate::{
-    ApprovalAuditCallback, ApprovalMode, ApprovalRequestCallback, CommandApprovalDecision,
-    CommandApprovalGate,
+    verify_and_explain_command, ApprovalAuditCallback, ApprovalExposureCallback, ApprovalMode,
+    ApprovalRequestCallback, CommandApprovalDecision, CommandApprovalGate,
 };
 use crate::conversation_handler::ConversationHandler;
 use crate::credentials::{delete_api_key, get_masked_key, write_api_key};
 use crate::db::{get_default_db_path, get_program_data_dir, DatabaseManager};
-use crate::external_llm_manager::ExternalLLMManager;
+use crate::external_llm_manager::{is_loopback_host, validate_outbound_url, ExternalLLMManager};
 use crate::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
 use crate::hardware::detect_hardware;
 use crate::llama_manager::{
@@ -58,9 +58,10 @@ use crate::protocol::{
     StartPayload, SyncSessionStatePayload, UpgradeOfflineModelPayload, UserMessagePayload,
     WSEnvelope, YesReplyPayload, CLIENT_EVENT_CATALOG_FETCH,
     CLIENT_EVENT_CHECK_OFFLINE_MODEL_UPDATE, CLIENT_EVENT_CLOSE_CHECK,
-    CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE, CLIENT_EVENT_DELETE_API_KEY,
-    CLIENT_EVENT_DELETE_SESSION, CLIENT_EVENT_DETECT_EXTERNAL_SERVERS,
-    CLIENT_EVENT_DOWNLOAD_OFFLINE_ASSETS, CLIENT_EVENT_GET_APPROVAL_HISTORY,
+    CLIENT_EVENT_CLOSE_EXPOSURE, CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE,
+    CLIENT_EVENT_DELETE_API_KEY, CLIENT_EVENT_DELETE_SESSION,
+    CLIENT_EVENT_DETECT_EXTERNAL_SERVERS, CLIENT_EVENT_DOWNLOAD_OFFLINE_ASSETS,
+    CLIENT_EVENT_GET_APPROVAL_HISTORY, CLIENT_EVENT_GET_OPEN_EXPOSURES,
     CLIENT_EVENT_GET_SETTINGS, CLIENT_EVENT_HARDWARE_QUERY,
     CLIENT_EVENT_INTAKE_CHAT, CLIENT_EVENT_LIST_SESSIONS, CLIENT_EVENT_LOAD_SESSION,
     CLIENT_EVENT_NO_REPLY, CLIENT_EVENT_PROBLEM_NOT_SOLVED, CLIENT_EVENT_PROBLEM_SOLVED,
@@ -82,7 +83,7 @@ use crate::protocol::{
     SERVER_EVENT_EXTERNAL_SERVERS, SERVER_EVENT_HARDWARE_INFO, SERVER_EVENT_HYPOTHESIS_UPDATE,
     SERVER_EVENT_NODE_COMPLETE, SERVER_EVENT_NODE_START, SERVER_EVENT_OFFLINE_DOWNLOAD_PROGRESS,
     SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT, SERVER_EVENT_OFFLINE_MODEL_UPDATE_STATUS,
-    SERVER_EVENT_PAUSED, SERVER_EVENT_REBOOT_REQUIRED, SERVER_EVENT_RESUMED,
+    SERVER_EVENT_OPEN_EXPOSURES_DATA, SERVER_EVENT_PAUSED, SERVER_EVENT_REBOOT_REQUIRED, SERVER_EVENT_RESUMED,
     SERVER_EVENT_SESSIONS_LIST, SERVER_EVENT_SESSION_END, SERVER_EVENT_SESSION_STATE_SYNC,
     SERVER_EVENT_SETTINGS_DATA, SERVER_EVENT_SMOKE_TEST_RESULT, SERVER_EVENT_SOLUTION_UPDATE,
     SERVER_EVENT_STATS_ALARMS_DATA, SERVER_EVENT_STATS_ALARM_HISTORY,
@@ -347,7 +348,12 @@ impl FixAIServer {
             let on_audit: ApprovalAuditCallback = Arc::new(move |entry| {
                 let db_c = db_audit.clone();
                 Box::pin(async move {
-                    let _ = db_c.record_command_approval(&entry);
+                    if let Err(e) = db_c.record_command_approval(&entry) {
+                        tracing::error!(
+                            "Failed to persist command approval audit record {}: {e}",
+                            entry.approval_id
+                        );
+                    }
                 })
             });
             let gate = Arc::new(CommandApprovalGate::new(
@@ -355,6 +361,31 @@ impl FixAIServer {
                 Some(on_req),
                 Some(on_audit),
             ));
+            let db_exp = self.db_manager.clone();
+            let exp_weak = Arc::downgrade(self);
+            let on_exp: ApprovalExposureCallback = Arc::new(move |record| {
+                let db_c = db_exp.clone();
+                let weak_c = exp_weak.clone();
+                Box::pin(async move {
+                    if let Err(e) = db_c.record_open_exposure(&record) {
+                        tracing::error!(
+                            "Failed to persist open exposure record {}: {e}",
+                            record.exposure_id
+                        );
+                    }
+                    if let Some(srv) = weak_c.upgrade() {
+                        if let Ok(list) = srv.db_manager.list_open_exposures(true) {
+                            srv.send_to(
+                                SERVER_EVENT_OPEN_EXPOSURES_DATA,
+                                json!({"exposures": list}),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                })
+            });
+            gate.set_exposure_callback(on_exp).await;
             *self.approval_gate.lock().await = Some(Arc::clone(&gate));
             let mut st = self.state.lock().await;
             st.runtime_deps.approval_gate = Some(gate);
@@ -386,6 +417,14 @@ impl FixAIServer {
             }
         }
 
+        let allow_non_loopback =
+            std::env::var("FIXAI_ALLOW_NON_LOOPBACK").as_deref() == Ok("1");
+        if !is_loopback_host(&self.host) && !allow_non_loopback {
+            anyhow::bail!(
+                "Refusing to bind FixAI WebSocket server to non-loopback host '{}'. Set FIXAI_ALLOW_NON_LOOPBACK=1 to override.",
+                self.host
+            );
+        }
         let addr: SocketAddr = format!("{}:{}", self.host, self.requested_port).parse()?;
         let listener = TcpListener::bind(addr).await?;
         let bound_port = listener.local_addr()?.port();
@@ -533,6 +572,28 @@ impl FixAIServer {
                 })
                 .unwrap_or("");
             let query_valid: bool = query_token.as_bytes().ct_eq(expected_token.as_bytes()).into();
+            let origin = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let origin_allowed = origin.is_empty()
+                || origin == "null"
+                || origin.starts_with("file://")
+                || origin.starts_with("app://")
+                || origin.starts_with("http://127.0.0.1")
+                || origin.starts_with("https://127.0.0.1")
+                || origin.starts_with("http://localhost")
+                || origin.starts_with("https://localhost")
+                || origin.starts_with("http://[::1]")
+                || origin.starts_with("https://[::1]");
+            if !origin_allowed {
+                let mut err: ErrorResponse = Response::new(Some("Forbidden Origin\n".to_string()));
+                *err.status_mut() = StatusCode::FORBIDDEN;
+                return Err(err);
+            }
             if !(header_valid || query_valid) {
                 let mut err: ErrorResponse = Response::new(Some("Unauthorized\n".to_string()));
                 *err.status_mut() = StatusCode::UNAUTHORIZED;
@@ -558,6 +619,30 @@ impl FixAIServer {
                 }
             }
         });
+
+        // Re-send any pending command approval prompts and open exposures on connect/reload.
+        if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+            for req in gate.pending_requests().await {
+                if let Ok(val) = serde_json::to_value(&req) {
+                    self.send_to(
+                        SERVER_EVENT_COMMAND_APPROVAL_REQUEST,
+                        val,
+                        None,
+                        Some(client_id),
+                    );
+                }
+            }
+        }
+        if let Ok(open_exps) = self.db_manager.list_open_exposures(true) {
+            if !open_exps.is_empty() {
+                self.send_to(
+                    SERVER_EVENT_OPEN_EXPOSURES_DATA,
+                    json!({"exposures": open_exps}),
+                    None,
+                    Some(client_id),
+                );
+            }
+        }
 
         // Trigger pending post-reboot resume or crash lock prompt on initial connection
         let pending_resume = {
@@ -1696,6 +1781,9 @@ impl FixAIServer {
                     st.evidence_emitted_count = 0;
                     st.pending_ws_keys.clear();
                 }
+                if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+                    gate.cancel_all().await;
+                }
                 if let Some(runner) = self.runner.lock().await.as_ref() {
                     runner.clear_stop();
                 }
@@ -1888,6 +1976,9 @@ impl FixAIServer {
                     return;
                 };
                 let _ = self.db_manager.clear_conversation_delta(&tid);
+                if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+                    gate.cancel_all().await;
+                }
                 if let Some(runner) = self.runner.lock().await.as_ref() {
                     runner.clear_stop();
                 }
@@ -2104,6 +2195,9 @@ impl FixAIServer {
                 self.db_manager
                     .set_config("selected_provider", &parsed.provider_id)?;
                 self.db_manager.set_config("selected_model", &parsed.model)?;
+                if !parsed.base_url.trim().is_empty() {
+                    validate_outbound_url(&parsed.base_url, true)?;
+                }
                 self.db_manager
                     .set_config("external_endpoint_url", &parsed.base_url)?;
                 self.db_manager.set_config(
@@ -2155,7 +2249,7 @@ impl FixAIServer {
                     SERVER_EVENT_SETTINGS_DATA,
                     self.build_settings_payload(),
                     req_id,
-                    Some(client_id),
+                    None,
                 );
                 Ok(())
             }
@@ -2164,7 +2258,7 @@ impl FixAIServer {
                     SERVER_EVENT_SETTINGS_DATA,
                     self.build_settings_payload(),
                     req_id,
-                    Some(client_id),
+                    None,
                 );
                 Ok(())
             }
@@ -2534,7 +2628,126 @@ impl FixAIServer {
                     SERVER_EVENT_SETTINGS_DATA,
                     self.build_settings_payload(),
                     req_id,
+                    None,
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_GET_OPEN_EXPOSURES => {
+                let parsed: crate::protocol::OpenExposuresPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let list = self.db_manager.list_open_exposures(parsed.only_open)?;
+                self.send_to(
+                    SERVER_EVENT_OPEN_EXPOSURES_DATA,
+                    json!({"exposures": list}),
+                    req_id,
                     Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_CLOSE_EXPOSURE => {
+                let parsed: crate::protocol::CloseExposurePayload =
+                    serde_json::from_value(payload)?;
+                let all = self.db_manager.list_open_exposures(false)?;
+                let Some(record) = all.into_iter().find(|r| r.exposure_id == parsed.exposure_id)
+                else {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": format!("Exposure record {} not found.", parsed.exposure_id)}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return;
+                };
+                let reclose_script = record.reclose_commands.join("\n");
+                if reclose_script.trim().is_empty() {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": "No re-close commands recorded for this exposure."}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return;
+                }
+                let gate_opt = self.approval_gate.lock().await.clone();
+                let deps = self.state.lock().await.runtime_deps.clone();
+                let approved = if let Some(gate) = gate_opt {
+                    let mode = gate.mode().await;
+                    let assessment = verify_and_explain_command(
+                        &reclose_script,
+                        "close_exposure",
+                        mode,
+                        deps.llm.as_deref(),
+                        deps.mock_mode,
+                    )
+                    .await;
+                    if assessment.blocked {
+                        self.send_to(
+                            SERVER_EVENT_ERROR,
+                            json!({"message": assessment.block_reason.unwrap_or_else(|| "Re-close command blocked by guardrails.".to_string())}),
+                            req_id,
+                            Some(client_id),
+                        );
+                        return;
+                    }
+                    gate.request_approval(&record.thread_id, assessment)
+                        .await
+                        .approved
+                } else {
+                    false
+                };
+                if !approved {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": "Re-close command was denied or cancelled."}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return;
+                }
+                let res = crate::runner::run_phase_with_watchdog(
+                    crate::runner::build_shell_command(&reclose_script),
+                    1,
+                    1,
+                    deps.phase_timeout.min(120.0),
+                    Some(&reclose_script),
+                    None,
+                    false,
+                    deps.subprocess_executor.as_ref(),
+                )
+                .await;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match res {
+                    Ok(pr) if pr.exit_code == 0 && !pr.fatal => {
+                        let _ = self.db_manager.mark_exposure_status(
+                            &record.exposure_id,
+                            "closed",
+                            "Re-close commands completed cleanly.",
+                            Some(now_ms),
+                        );
+                    }
+                    Ok(pr) => {
+                        let _ = self.db_manager.mark_exposure_status(
+                            &record.exposure_id,
+                            "failed",
+                            &format!("Re-close exited {}: {}", pr.exit_code, pr.stderr),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self.db_manager.mark_exposure_status(
+                            &record.exposure_id,
+                            "failed",
+                            &format!("Re-close error: {e}"),
+                            None,
+                        );
+                    }
+                }
+                let list = self.db_manager.list_open_exposures(true)?;
+                self.send_to(
+                    SERVER_EVENT_OPEN_EXPOSURES_DATA,
+                    json!({"exposures": list}),
+                    req_id,
+                    None,
                 );
                 Ok(())
             }

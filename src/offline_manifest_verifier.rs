@@ -264,6 +264,7 @@ impl OfflineManifestManager {
         timeout: Duration,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .https_only(true)
             .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -343,7 +344,18 @@ impl OfflineManifestManager {
         let fetch_res: Result<(Vec<u8>, Vec<u8>)> = async {
             let m_resp = self.client.get(&self.manifest_url).send().await?.error_for_status()?;
             let s_resp = self.client.get(&self.signature_url).send().await?.error_for_status()?;
-            Ok((m_resp.bytes().await?.to_vec(), s_resp.bytes().await?.to_vec()))
+            if m_resp.content_length().unwrap_or(0) > 5 * 1024 * 1024 {
+                bail!("Remote manifest exceeds 5 MiB safety limit.");
+            }
+            if s_resp.content_length().unwrap_or(0) > 4096 {
+                bail!("Remote manifest signature exceeds 4 KiB safety limit.");
+            }
+            let m_bytes = m_resp.bytes().await?;
+            let s_bytes = s_resp.bytes().await?;
+            if m_bytes.len() > 5 * 1024 * 1024 || s_bytes.len() > 4096 {
+                bail!("Remote manifest or signature exceeded safety size cap.");
+            }
+            Ok((m_bytes.to_vec(), s_bytes.to_vec()))
         }
         .await;
 
@@ -517,6 +529,7 @@ pub async fn download_and_verify_file(
     }
 
     let client = reqwest::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
         .build()?;
@@ -690,6 +703,9 @@ pub async fn download_offline_assets(
     fs::create_dir_all(&stage_root)?;
 
     for (b_name, part_name, meta) in &runtime_archives {
+        if b_name.contains("..") || b_name.contains('/') || b_name.contains('\\') {
+            bail!("Invalid backend name '{b_name}'.");
+        }
         let url = meta
             .get("url")
             .and_then(|v| v.as_str())
@@ -748,7 +764,12 @@ pub async fn download_offline_assets(
     )
     .await?;
 
-    let exe_path = runtime_dir.join("llama-server.exe");
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let exe_path = runtime_dir.join(exe_name);
     Ok(serde_json::json!({
         "tier_id": tier_id,
         "backend": backends_to_stage[0],

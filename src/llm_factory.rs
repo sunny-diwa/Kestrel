@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::credentials::get_api_key;
-use crate::external_llm_manager::normalize_base_url;
+use crate::external_llm_manager::{normalize_base_url, validate_outbound_url};
 use crate::models_dev_manager::{
     default_provider_base_url, ModelsDevManager, GROQ_BASE_URL, GROQ_DEFAULT_MODEL,
 };
@@ -306,15 +306,24 @@ impl HttpChatClient {
                     );
                 }
                 let kind = match pid.as_str() {
-                    "google" => ProviderKind::Google,
+                    "google" => {
+                        if model_name.contains(['/', '?', '#', '\\']) || model_name.contains("..") {
+                            bail!("Invalid Google model name '{model_name}'.");
+                        }
+                        ProviderKind::Google
+                    }
                     "anthropic" => ProviderKind::Anthropic,
-                    _ => ProviderKind::OpenAICompatible {
-                        base_url: if resolved_url.is_empty() {
-                            "https://api.openai.com/v1".to_string()
+                    _ => {
+                        let raw = if resolved_url.is_empty() {
+                            "https://api.openai.com/v1"
                         } else {
-                            resolved_url.trim_end_matches('/').to_string()
-                        },
-                    },
+                            resolved_url.trim_end_matches('/')
+                        };
+                        let validated = validate_outbound_url(raw, false)?;
+                        ProviderKind::OpenAICompatible {
+                            base_url: validated,
+                        }
+                    }
                 };
                 Ok(Self {
                     kind,

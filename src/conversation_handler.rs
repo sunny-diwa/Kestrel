@@ -430,7 +430,7 @@ impl ConversationHandler {
         let cleaned = user_text.trim();
         let out = if greeting_only_re().is_match(cleaned) {
             PreDiagnosticChatOutput {
-                reply_text: "Hi! Tell me what Windows or PC issue you're experiencing, and once it's clear we can start troubleshooting.".to_string(),
+                reply_text: "Hi! Tell me what PC or OS issue you're experiencing, and once it's clear we can start troubleshooting.".to_string(),
                 problem_defined: false,
                 refined_problem: None,
             }

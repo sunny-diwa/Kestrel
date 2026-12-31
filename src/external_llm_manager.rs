@@ -14,12 +14,74 @@ pub const DEFAULT_EXTERNAL_ENDPOINTS: &[(&str, &str)] = &[
     ("localai", "http://localhost:8080/v1"),
 ];
 
-pub fn normalize_base_url(base_url: &str) -> Result<String> {
-    let cleaned = base_url.trim().trim_end_matches('/');
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    if h == "localhost" || h == "::1" || h == "127.0.0.1" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Validate an outbound HTTP(S) URL:
+/// - Rejects non-HTTP(S) schemes (`file://`, `ftp://`, etc.) and embedded userinfo (`user:pass@`).
+/// - Rejects link-local / cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`).
+/// - Requires `https://` for all non-loopback hosts so API keys/webhooks never travel in cleartext.
+pub fn validate_outbound_url(raw_url: &str, allow_http_loopback: bool) -> Result<String> {
+    let cleaned = raw_url.trim().trim_end_matches('/');
     if cleaned.is_empty() {
-        bail!("External local base_url must not be empty.");
+        bail!("URL must not be empty.");
+    }
+    let (scheme, rest) = cleaned
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("URL must include http:// or https:// scheme."))?;
+    let scheme_lower = scheme.to_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        bail!("Disallowed URL scheme '{scheme_lower}'; only http/https are allowed.");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("URL is missing host.");
+    }
+    if authority.contains('@') {
+        bail!("Embedded URL credentials (user:pass@host) are not allowed.");
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.trim().to_lowercase();
+    if host_lower.is_empty() {
+        bail!("URL host must not be empty.");
+    }
+    if host_lower == "0.0.0.0" || host_lower == "::" {
+        bail!("Wildcard host '{host_lower}' is not allowed for outbound requests.");
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) if v4.is_link_local() || v4.is_unspecified() => {
+                bail!("Blocked link-local/metadata/unspecified IPv4 address: {v4}");
+            }
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                if (first & 0xffc0) == 0xfe80 || v6.is_unspecified() {
+                    bail!("Blocked link-local/unspecified IPv6 address: {v6}");
+                }
+            }
+            _ => {}
+        }
+    }
+    if scheme_lower == "http" && !(allow_http_loopback && is_loopback_host(&host_lower)) {
+        bail!("Refusing cleartext http:// to non-loopback host '{host_lower}'; use https://.");
     }
     Ok(cleaned.to_string())
+}
+
+pub fn normalize_base_url(base_url: &str) -> Result<String> {
+    validate_outbound_url(base_url, true)
 }
 
 fn build_auth_headers(api_key: Option<&str>) -> HeaderMap {
