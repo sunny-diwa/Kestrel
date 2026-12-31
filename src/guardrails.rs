@@ -1,4 +1,4 @@
-//! Static single-pass regex guardrails blocking catastrophic PowerShell commands pre-execution.
+//! Static single-pass regex guardrails blocking catastrophic Windows PowerShell & Linux bash commands.
 //!
 //! Uses `regex::RegexSet` so all patterns are scanned simultaneously in linear time O(n),
 //! avoiding the per-pattern loop overhead of the Python implementation.
@@ -12,38 +12,73 @@ use thiserror::Error;
 pub const BANNED_PATTERNS: &[&str] = &[
     r"(?i)\bformat-volume\b",
     r"(?i)\bdiskpart\b",
-    r"(?i)\b(rmdir|rd)\s+.*c:\\.*(/s|/q)\b",
-    r"(?i)\b(rmdir|rd)\s+.*(/s|/q).*c:\\",
-    r"(?i)\b(remove-item|rm|ri)\b.*c:\\.*-recurse\b",
-    r"(?i)\b(remove-item|rm|ri)\b.*-recurse.*c:\\",
+    r"(?i)\b(rmdir|rd)\s+.*c:[/\\].*(/s|/q)\b",
+    r"(?i)\b(rmdir|rd)\s+.*(/s|/q).*c:[/\\]",
+    r"(?i)\b(remove-item|rm|ri)\b.*c:[/\\].*-recurse\b",
+    r"(?i)\b(remove-item|rm|ri)\b.*-recurse.*c:[/\\]",
     r"(?i)\bclear-disk\b",
-    r"(?i)(?:-e(?:nc(?:odedcommand)?)?)\s+[A-Za-z0-9+/=]{8,}",
+    r"(?i)(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[A-Za-z0-9+/=]{8,}",
     r"(?i)\b(invoke-expression|iex)\b",
-    r"(?i)\breg\s+delete\s+hklm\\(system|software|sam|security)\b",
+    r#"(?i)\breg\s+delete\s+["']?hklm\\(system|software|sam|security)\b"#,
     r"(?i)\bbcdedit\b.*(/delete|/set)\b",
     r"(?i)\bvssadmin\s+delete\s+shadows\b",
+];
+
+/// Catastrophic Linux/POSIX command patterns that are always blocked unconditionally.
+pub const LINUX_BANNED_PATTERNS: &[&str] = &[
+    r"(?i)\brm\s+(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive\s+--force|--force\s+--recursive|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*)\s+(--no-preserve-root\s+)?(/\*?|/(bin|boot|dev|etc|lib|lib64|proc|root|sbin|sys|usr|var)(/\*?)?)(\s|$|;|&|\|)",
+    r"(?i)\bmkfs(\.[a-z0-9]+)?\b",
+    r"(?i)\bdd\b.*\bof=/dev/(sd|nvme|vd|hd|xvd|mmcblk)",
+    r"(?i)\bwipefs\b",
+    r"(?i)\bshred\b.*\s+/dev/",
+    r"(?i)\bchmod\b.*(-R|--recursive).*777\s+/(\s|$|;|&|\|)",
+    r"(?i)\bchown\b.*(-R|--recursive).*\s+/(\s|$|;|&|\|)",
+    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+    r"(?i)\b(curl|wget)\b.*\|\s*(sudo\s+)?(ba|z|da|a)?sh\b",
+    r"(?i)\bbase64\b.*(-d|--decode).*\|.*\b(ba|z|da|a)?sh\b",
+    r"(?i)\beval\b",
 ];
 
 pub const WRITE_MUTATION_PATTERNS: &[&str] = &[
     r"(?i)\b(set|new|remove|add|clear|stop|start|restart|suspend|resume|enable|disable|reset|restore|install|uninstall|update|rename|move|copy|export|import|register|unregister|revoke|grant|block|unblock|repair|mount|dismount|initialize|optimize|compress|expand)-[a-z][a-z0-9]*\b",
     r"(?i)\bformat-(volume|disk|partition|vhd)\b",
-    r"(?i)\b(out-file|tee-object|write-eventlog|write-volumeCache|send-mailmessage|start-process|start-job|invoke-webrequest|invoke-restmethod|invoke-wmimethod|invoke-cimmethod|invoke-command|invoke-expression|enter-pssession|add-type|new-object)\b",
-    r"(?i)\b(iex|iwr|irm|curl|wget|del|erase|rmdir|rd|mkdir|md|xcopy|robocopy|mv|cp|rm|ri|ni|si|sp|rp)\b",
+    r"(?i)\b(out-file|tee-object|write-eventlog|write-volumeCache|send-mailmessage|start-process|start-job|invoke-webrequest|invoke-restmethod|invoke-wmimethod|invoke-cimmethod|invoke-command|invoke-expression|enter-pssession|add-type|new-object|start-transcript)\b",
+    r"(?i)\b(iex|iwr|irm|curl|wget|del|erase|rmdir|rd|mkdir|md|xcopy|robocopy|mv|cp|rm|ri|ni|si|sp|rp|ac|clc|clv|mi|rni|ii|saps|spps|sasv|spsv|sal|epcsv|ipcsv|icm|sajb)\b",
     r"(?i)\breg(\.exe)?\s+(add|delete|import|copy|restore|load|unload|save)\b",
     r"(?i)\bsc(\.exe)?\s+(config|start|stop|delete|create|failure|sdset|pause|continue)\b",
     r"(?i)\bschtasks(\.exe)?\s+/(create|delete|change|run|end)\b",
     r"(?i)\bpnputil(\.exe)?\s+/(add-driver|delete-driver|enable-device|disable-device|restart-device|install)\b",
-    r"(?i)\b(netsh|dism|bcdedit|icacls|takeown|cacls|attrib|bitsadmin|certutil|mshta|rundll32|regsvr32|shutdown)(\.exe)?\b",
+    r"(?i)\b(netsh|dism|bcdedit|icacls|takeown|cacls|attrib|bitsadmin|certutil|mshta|rundll32|regsvr32|shutdown|taskkill|wevtutil|msiexec|winget|choco|bcdboot|diskshadow|mountvol|powercfg|gpupdate|runas|wusa)(\.exe)?\b",
     r"(?i)\bsfc(\.exe)?\s+/scannow\b",
     r"(?i)\bwmic(\.exe)?\b.*\bcall\b",
     r"(?i)\b(powershell|pwsh|cmd)(\.exe)?\b",
     r"(?i)(?:>>?|[12*]>>?)\s*[^\s>=]",
-    r"(?i)\[system\.io\.(file|directory|path)\]::(write|append|delete|create|move|copy)",
+    r"(?i)\[(?:system\.)?io\.(file|directory|path)\]::(write|append|delete|create|move|copy)",
+    r"(?i)\[(?:microsoft\.win32\.registry|environment|scriptblock|activator|system\.convert)\]::(setvalue|setenvironmentvariable|create|createinstance|frombase64string)",
     r"(?i)\.(delete|create|setvalue|put|invoke|kill|terminate|start|stop)\s*\(",
     r"(?m)(?:^|[;&|]\s*)&\s+",
 ];
 
+/// Conservative Linux/POSIX write, privilege, package, service, network, or exec patterns.
+pub const LINUX_WRITE_MUTATION_PATTERNS: &[&str] = &[
+    r"(?i)\b(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|chgrp|ln|dd|tee|truncate|install|unlink|chattr|setfacl|shred|rsync|scp|sftp|tar\s+.*-[a-z]*x|unzip|sed\s+-i|patch)\b",
+    r"(?i)\b(apt|apt-get)\s+(install|remove|purge|autoremove|upgrade|dist-upgrade|full-upgrade|update|fix-broken)\b",
+    r"(?i)\b(dnf|yum|zypper)\s+(install|remove|erase|update|upgrade|reinstall|downgrade)\b",
+    r"(?i)\bpacman\s+(-[SRU]|--sync|--remove)\b",
+    r"(?i)\bapk\s+(add|del|upgrade)\b",
+    r"(?i)\b(snap|flatpak)\s+(install|remove|uninstall|update|refresh)\b",
+    r"(?i)\bdpkg\s+(-[irP]|--install|--remove|--purge|--configure)\b",
+    r"(?i)\brpm\s+(-[iUe]|--install|--upgrade|--erase)\b",
+    r"(?i)\b(pip|pip3|npm|cargo)\s+(install|uninstall)\b",
+    r"(?i)\bsystemctl\s+(start|stop|restart|reload|try-restart|enable|disable|mask|unmask|daemon-reload|edit|set-property|isolate|reboot|poweroff|halt|suspend|hibernate|kexec|reset-failed)\b",
+    r"(?i)\bservice\s+[A-Za-z0-9_.@-]+\s+(start|stop|restart|reload|force-reload)\b",
+    r"(?i)\b(sysctl\s+(-w|--write)|ip\s+(link|addr|address|route|neigh|rule)\s+(add|del|delete|set|change|replace|flush)|nmcli\s+.*\b(mod|modify|up|down|add|delete)\b)",
+    r"(?i)\b(ufw|iptables|ip6tables|nft|firewall-cmd|modprobe|rmmod|insmod|mount|umount|swapon|swapoff|losetup|mkswap|useradd|usermod|userdel|groupadd|groupmod|groupdel|passwd|chpasswd|visudo|crontab|at|reboot|poweroff|halt|shutdown|kill|killall|pkill|sudo|su|pkexec|chroot|nsenter|wsl)\b",
+    r"(?i)\b(bash|sh|dash|zsh|fish|python|python2|python3|perl|ruby|node)\b",
+];
+
 struct CompiledGuardrails {
+    banned_patterns: Vec<&'static str>,
     set: RegexSet,
     regexes: Vec<Regex>,
     write_set: RegexSet,
@@ -53,17 +88,25 @@ struct CompiledGuardrails {
 fn compiled() -> &'static CompiledGuardrails {
     static INSTANCE: OnceLock<CompiledGuardrails> = OnceLock::new();
     INSTANCE.get_or_init(|| {
-        let set = RegexSet::new(BANNED_PATTERNS).expect("valid banned regex set");
-        let regexes = BANNED_PATTERNS
+        let mut banned_patterns = Vec::with_capacity(BANNED_PATTERNS.len() + LINUX_BANNED_PATTERNS.len());
+        banned_patterns.extend_from_slice(BANNED_PATTERNS);
+        banned_patterns.extend_from_slice(LINUX_BANNED_PATTERNS);
+        let set = RegexSet::new(&banned_patterns).expect("valid banned regex set");
+        let regexes = banned_patterns
             .iter()
             .map(|p| Regex::new(p).expect("valid banned regex"))
             .collect();
-        let write_set = RegexSet::new(WRITE_MUTATION_PATTERNS).expect("valid write regex set");
-        let write_regexes = WRITE_MUTATION_PATTERNS
+
+        let mut all_write = Vec::with_capacity(WRITE_MUTATION_PATTERNS.len() + LINUX_WRITE_MUTATION_PATTERNS.len());
+        all_write.extend_from_slice(WRITE_MUTATION_PATTERNS);
+        all_write.extend_from_slice(LINUX_WRITE_MUTATION_PATTERNS);
+        let write_set = RegexSet::new(&all_write).expect("valid write regex set");
+        let write_regexes = all_write
             .iter()
             .map(|p| Regex::new(p).expect("valid write regex"))
             .collect();
         CompiledGuardrails {
+            banned_patterns,
             set,
             regexes,
             write_set,
@@ -167,7 +210,7 @@ pub fn check_script_guardrails(script: Option<&str>) -> GuardrailResult {
     let mut violations = Vec::new();
     let mut matched_patterns = Vec::new();
     for idx in matches.into_iter() {
-        let pattern_str = BANNED_PATTERNS[idx];
+        let pattern_str = guard.banned_patterns[idx];
         matched_patterns.push(pattern_str.to_string());
         let snippet = guard.regexes[idx]
             .find(text)

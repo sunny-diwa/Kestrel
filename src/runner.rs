@@ -67,7 +67,7 @@ fn transient_lock_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(being used by another process|sharing violation|error_sharing_violation|cannot access the file|lock timeout|stoppending|startpending|registry key.*marked for deletion)",
+            r"(?i)(being used by another process|sharing violation|error_sharing_violation|cannot access the file|lock timeout|stoppending|startpending|registry key.*marked for deletion|could not get lock|waiting for cache lock|dpkg.*lock|resource temporarily unavailable|text file busy|device or resource busy)",
         )
         .expect("valid transient lock regex")
     })
@@ -81,7 +81,12 @@ fn secret_redaction_rules() -> &'static Vec<(Regex, &'static str)> {
             (Regex::new(r"AIza[0-9A-Za-z_-]{20,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"tvly-[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"gsk_[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"nvapi-[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"lsv2_[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
+            (
+                Regex::new(r"(?i)(x-goog-api-key['\":\s=]+)[A-Za-z0-9._-]{8,}").unwrap(),
+                "${1}[REDACTED]",
+            ),
             (
                 Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._-]{8,}").unwrap(),
                 "${1}[REDACTED]",
@@ -275,12 +280,55 @@ impl WindowsJobObject {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(windows)))]
+pub struct WindowsJobObject {
+    pgid: Option<libc::pid_t>,
+    pub assigned: bool,
+}
+
+#[cfg(all(unix, not(windows)))]
+impl WindowsJobObject {
+    pub fn new() -> Self {
+        Self {
+            pgid: None,
+            assigned: false,
+        }
+    }
+
+    pub fn assign_pid(&mut self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // Child is spawned with `.process_group(0)`, so its PGID equals its PID.
+        self.pgid = Some(pid as libc::pid_t);
+        self.assigned = true;
+        true
+    }
+
+    pub fn terminate(&mut self, _exit_code: u32) -> bool {
+        let Some(pgid) = self.pgid.take() else {
+            return false;
+        };
+        let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        rc == 0
+    }
+
+    pub fn close(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            // Reap any remaining grandchildren in the isolated process group (ignore ESRCH).
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub struct WindowsJobObject {
     pub assigned: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl WindowsJobObject {
     pub fn new() -> Self {
         Self { assigned: false }
@@ -394,7 +442,33 @@ pub fn build_powershell_command(script_text: &str) -> Vec<String> {
     ]
 }
 
-/// Restrict a file or directory DACL strictly to Administrators and SYSTEM on Windows.
+/// Build an isolated non-interactive `bash` invocation for Linux/Unix execution.
+pub fn build_bash_command(script_text: &str) -> Vec<String> {
+    vec![
+        "bash".to_string(),
+        "--noprofile".to_string(),
+        "--norc".to_string(),
+        "-euo".to_string(),
+        "pipefail".to_string(),
+        "-c".to_string(),
+        script_text.to_string(),
+    ]
+}
+
+/// Build the native platform shell invocation (`powershell.exe` on Windows, `bash` on Linux/Unix).
+pub fn build_shell_command(script_text: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        build_powershell_command(script_text)
+    }
+    #[cfg(not(windows))]
+    {
+        build_bash_command(script_text)
+    }
+}
+
+/// Restrict a file or directory DACL strictly to Administrators/SYSTEM on Windows,
+/// or owner-only (`0700` dir / `0600` file) on Unix/Linux.
 pub fn restrict_administrators_acl(path: &Path, is_dir: bool) {
     #[cfg(windows)]
     {
@@ -411,7 +485,13 @@ pub fn restrict_administrators_acl(path: &Path, is_dir: bool) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (path, is_dir);
     }
@@ -479,6 +559,11 @@ pub async fn run_phase_with_watchdog(
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().process_group(0);
         }
 
         let child = command.spawn()?;
@@ -625,18 +710,39 @@ pub async fn run_phase_with_lock_retry(
 }
 
 pub fn build_tier2_health_check_script() -> &'static str {
-    "$ErrorActionPreference = 'Stop'; \
-     $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }); \
-     if ($adapters.Count -eq 0) { Write-Error 'No active network adapters up'; exit 99 }; \
-     try { Resolve-DnsName -Name 'localhost' -ErrorAction Stop | Out-Null } \
-     catch { Write-Error 'DNS resolution check failed'; exit 99 }; \
-     foreach ($svcName in @('Dnscache', 'Dhcp', 'BFE')) { \
-       $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue; \
-       if ($svc -and $svc.StartType -ne 'Disabled' -and $svc.Status -ne 'Running') { \
-         Write-Error \"Core service $svcName is not running ($($svc.Status))\"; exit 99 \
-       } \
-     }; \
-     exit 0"
+    #[cfg(windows)]
+    {
+        "$ErrorActionPreference = 'Stop'; \
+         $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }); \
+         if ($adapters.Count -eq 0) { Write-Error 'No active network adapters up'; exit 99 }; \
+         try { Resolve-DnsName -Name 'localhost' -ErrorAction Stop | Out-Null } \
+         catch { Write-Error 'DNS resolution check failed'; exit 99 }; \
+         foreach ($svcName in @('Dnscache', 'Dhcp', 'BFE')) { \
+           $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue; \
+           if ($svc -and $svc.StartType -ne 'Disabled' -and $svc.Status -ne 'Running') { \
+             Write-Error \"Core service $svcName is not running ($($svc.Status))\"; exit 99 \
+           } \
+         }; \
+         exit 0"
+    }
+    #[cfg(not(windows))]
+    {
+        "set -eu; \
+         if command -v ip >/dev/null 2>&1; then \
+           ip -o link show up | grep -vq 'lo:' || { echo 'No active network interfaces up' >&2; exit 99; }; \
+         fi; \
+         if command -v getent >/dev/null 2>&1; then \
+           getent hosts localhost >/dev/null 2>&1 || { echo 'DNS/hosts check failed for localhost' >&2; exit 99; }; \
+         fi; \
+         if command -v systemctl >/dev/null 2>&1; then \
+           for svc in NetworkManager systemd-networkd systemd-resolved; do \
+             if systemctl is-enabled \"$svc\" >/dev/null 2>&1 && ! systemctl is-active \"$svc\" >/dev/null 2>&1; then \
+               echo \"Core service $svc is not active\" >&2; exit 99; \
+             fi; \
+           done; \
+         fi; \
+         exit 0"
+    }
 }
 
 /// Execute Tier 2 health gate; on failure/timeout, dispatch rollback script in-process.
@@ -650,7 +756,7 @@ pub async fn run_tier2_health_gate_and_rollback(
 ) -> Result<(bool, PhaseResult, Option<Value>)> {
     let health_script = build_tier2_health_check_script();
     let health_res = run_phase_with_watchdog(
-        build_powershell_command(health_script),
+        build_shell_command(health_script),
         phase_index,
         total_phases,
         timeout_secs,
@@ -669,7 +775,7 @@ pub async fn run_tier2_health_gate_and_rollback(
     if let Some(code) = rollback_code {
         if !code.trim().is_empty() {
             let rb_res = run_phase_with_watchdog(
-                build_powershell_command(code),
+                build_shell_command(code),
                 1,
                 1,
                 timeout_secs.max(DEFAULT_PHASE_TIMEOUT_SECONDS),
@@ -791,6 +897,31 @@ fn enable_shutdown_privilege() -> bool {
     ok
 }
 
+/// Build an XDG autostart `.desktop` entry for resuming a FixAI session after Linux reboot.
+pub fn build_linux_autostart_desktop(thread_id: &str, app_executable: &str) -> String {
+    let safe_exe = app_executable.replace('\n', " ").replace('\r', " ");
+    let safe_tid = thread_id.replace('\n', " ").replace('\r', " ");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=FixAI Reboot Resume\n\
+         Exec=\"{safe_exe}\" --resume-session {safe_tid}\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_file() -> Option<PathBuf> {
+    if let Ok(cfg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = cfg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("autostart").join("fixai-reboot-resume.desktop"));
+        }
+    }
+    dirs::config_dir().map(|d| d.join("autostart").join("fixai-reboot-resume.desktop"))
+}
+
 pub fn initiate_reboot_handshake(
     thread_id: &str,
     next_phase: usize,
@@ -807,7 +938,11 @@ pub fn initiate_reboot_handshake(
     let exe = app_executable
         .map(|s| s.to_string())
         .unwrap_or_else(resolve_app_executable);
-    let register_script = build_reboot_resume_task_script(thread_id, &exe, None);
+    let register_script = if cfg!(target_os = "linux") {
+        build_linux_autostart_desktop(thread_id, &exe)
+    } else {
+        build_reboot_resume_task_script(thread_id, &exe, None)
+    };
 
     #[cfg(windows)]
     if !dry_run {
@@ -829,7 +964,30 @@ pub fn initiate_reboot_handshake(
             let _ = Command::new("shutdown.exe").args(["/r", "/t", "0"]).output();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if !dry_run {
+        if let Some(autostart_path) = linux_autostart_file() {
+            if let Some(parent) = autostart_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&autostart_path, &register_script)?;
+            restrict_administrators_acl(&autostart_path, false);
+        }
+        let ok = Command::new("systemctl")
+            .arg("reboot")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("reboot")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = dry_run;
 
     Ok(json!({
@@ -862,7 +1020,16 @@ pub fn unregister_reboot_task(dry_run: bool) -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(path) = linux_autostart_file() {
+            if path.exists() {
+                return fs::remove_file(path).is_ok();
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
