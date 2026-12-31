@@ -28,6 +28,10 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+use crate::command_gate::{
+    ApprovalAuditCallback, ApprovalMode, ApprovalRequestCallback, CommandApprovalDecision,
+    CommandApprovalGate,
+};
 use crate::conversation_handler::ConversationHandler;
 use crate::credentials::{delete_api_key, get_masked_key, write_api_key};
 use crate::db::{get_default_db_path, get_program_data_dir, DatabaseManager};
@@ -53,14 +57,17 @@ use crate::protocol::{
     SaveWebSearchSettingsPayload, SequenceCounter, SetThemePayload, SmokeTestPayload,
     StartPayload, SyncSessionStatePayload, UpgradeOfflineModelPayload, UserMessagePayload,
     WSEnvelope, YesReplyPayload, CLIENT_EVENT_CATALOG_FETCH,
-    CLIENT_EVENT_CHECK_OFFLINE_MODEL_UPDATE, CLIENT_EVENT_CLOSE_CHECK, CLIENT_EVENT_DELETE_API_KEY,
+    CLIENT_EVENT_CHECK_OFFLINE_MODEL_UPDATE, CLIENT_EVENT_CLOSE_CHECK,
+    CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE, CLIENT_EVENT_DELETE_API_KEY,
     CLIENT_EVENT_DELETE_SESSION, CLIENT_EVENT_DETECT_EXTERNAL_SERVERS,
-    CLIENT_EVENT_DOWNLOAD_OFFLINE_ASSETS, CLIENT_EVENT_GET_SETTINGS, CLIENT_EVENT_HARDWARE_QUERY,
+    CLIENT_EVENT_DOWNLOAD_OFFLINE_ASSETS, CLIENT_EVENT_GET_APPROVAL_HISTORY,
+    CLIENT_EVENT_GET_SETTINGS, CLIENT_EVENT_HARDWARE_QUERY,
     CLIENT_EVENT_INTAKE_CHAT, CLIENT_EVENT_LIST_SESSIONS, CLIENT_EVENT_LOAD_SESSION,
     CLIENT_EVENT_NO_REPLY, CLIENT_EVENT_PROBLEM_NOT_SOLVED, CLIENT_EVENT_PROBLEM_SOLVED,
     CLIENT_EVENT_RECONCILE_SESSION, CLIENT_EVENT_RESUME_WITHOUT_CHANGES,
     CLIENT_EVENT_RESUME_WITH_CHANGES, CLIENT_EVENT_SAVE_ONBOARDING_CONFIG,
-    CLIENT_EVENT_SAVE_WEB_SEARCH_SETTINGS, CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN,
+    CLIENT_EVENT_SAVE_WEB_SEARCH_SETTINGS, CLIENT_EVENT_SET_APPROVAL_MODE,
+    CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN,
     CLIENT_EVENT_SMOKE_TEST, CLIENT_EVENT_START, CLIENT_EVENT_STATS_DELETE_ALARM,
     CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT, CLIENT_EVENT_STATS_EXPORT,
     CLIENT_EVENT_STATS_GET_ALARMS, CLIENT_EVENT_STATS_GET_ALARM_HISTORY,
@@ -70,7 +77,8 @@ use crate::protocol::{
     CLIENT_EVENT_STOP, CLIENT_EVENT_SYNC_SESSION_STATE, CLIENT_EVENT_UPGRADE_OFFLINE_MODEL,
     CLIENT_EVENT_USER_MESSAGE, CLIENT_EVENT_YES_REPLY, SERVER_EVENT_AGENT_QUESTION,
     SERVER_EVENT_CATALOG_DATA, SERVER_EVENT_CHAT_REPLY, SERVER_EVENT_CLOSE_STATUS,
-    SERVER_EVENT_CLOSE_WARNING, SERVER_EVENT_ERROR, SERVER_EVENT_EVIDENCE_UPDATE,
+    SERVER_EVENT_CLOSE_WARNING, SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA,
+    SERVER_EVENT_COMMAND_APPROVAL_REQUEST, SERVER_EVENT_ERROR, SERVER_EVENT_EVIDENCE_UPDATE,
     SERVER_EVENT_EXTERNAL_SERVERS, SERVER_EVENT_HARDWARE_INFO, SERVER_EVENT_HYPOTHESIS_UPDATE,
     SERVER_EVENT_NODE_COMPLETE, SERVER_EVENT_NODE_START, SERVER_EVENT_OFFLINE_DOWNLOAD_PROGRESS,
     SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT, SERVER_EVENT_OFFLINE_MODEL_UPDATE_STATUS,
@@ -152,6 +160,7 @@ pub struct FixAIServer {
     models_dev_manager: Arc<AsyncMutex<ModelsDevManager>>,
     runner: Arc<AsyncMutex<Option<GraphRunner>>>,
     pub stats_service: StatsService,
+    approval_gate: Arc<AsyncMutex<Option<Arc<CommandApprovalGate>>>>,
 }
 
 impl FixAIServer {
@@ -228,6 +237,7 @@ impl FixAIServer {
             models_dev_manager: Arc::new(AsyncMutex::new(ModelsDevManager::default())),
             runner: Arc::new(AsyncMutex::new(None)),
             stats_service,
+            approval_gate: Arc::new(AsyncMutex::new(None)),
         })
     }
 
@@ -312,6 +322,43 @@ impl FixAIServer {
         {
             let mut rg = self.runner.lock().await;
             *rg = Some(GraphRunner::new(Some(self.db_manager.clone()), Some(on_event)));
+        }
+
+        // Wire per-command human-in-the-loop approval gate (static + 2nd LLM verification).
+        {
+            let initial_mode = self
+                .db_manager
+                .get_config("approval_mode", None)
+                .ok()
+                .flatten()
+                .map(|m| ApprovalMode::parse(&m))
+                .unwrap_or(ApprovalMode::ReadAutoWriteApproval);
+            let req_weak = Arc::downgrade(self);
+            let on_req: ApprovalRequestCallback = Arc::new(move |req| {
+                let weak = req_weak.clone();
+                Box::pin(async move {
+                    if let Some(srv) = weak.upgrade() {
+                        if let Ok(val) = serde_json::to_value(&req) {
+                            srv.send_to(SERVER_EVENT_COMMAND_APPROVAL_REQUEST, val, None, None);
+                        }
+                    }
+                })
+            });
+            let db_audit = self.db_manager.clone();
+            let on_audit: ApprovalAuditCallback = Arc::new(move |entry| {
+                let db_c = db_audit.clone();
+                Box::pin(async move {
+                    let _ = db_c.record_command_approval(&entry);
+                })
+            });
+            let gate = Arc::new(CommandApprovalGate::new(
+                initial_mode,
+                Some(on_req),
+                Some(on_audit),
+            ));
+            *self.approval_gate.lock().await = Some(Arc::clone(&gate));
+            let mut st = self.state.lock().await;
+            st.runtime_deps.approval_gate = Some(gate);
         }
 
         // Wire UI notice callback
@@ -440,6 +487,9 @@ impl FixAIServer {
     pub async fn stop(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
+        if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+            gate.cancel_all().await;
+        }
         self.stats_service.stop().await;
 
         {
@@ -1204,6 +1254,7 @@ impl FixAIServer {
         };
         json!({
             "theme": cfg.get("theme").map(|s| s.as_str()).unwrap_or("black"),
+            "approval_mode": cfg.get("approval_mode").map(|s| s.as_str()).unwrap_or("read_auto_write_approval"),
             "execution_mode": mode,
             "selected_provider": provider,
             "selected_model": cfg.get("selected_model").map(|s| s.as_str()).unwrap_or(""),
@@ -1660,6 +1711,9 @@ impl FixAIServer {
                 Ok(())
             }
             CLIENT_EVENT_STOP => {
+                if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+                    gate.cancel_all().await;
+                }
                 if let Some(runner) = self.runner.lock().await.as_ref() {
                     if runner.is_running() {
                         runner.request_stop();
@@ -2463,6 +2517,60 @@ impl FixAIServer {
                 self.send_to(
                     SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA,
                     ctx,
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_SET_APPROVAL_MODE => {
+                let parsed: crate::protocol::SetApprovalModePayload =
+                    serde_json::from_value(payload)?;
+                let mode = ApprovalMode::parse(&parsed.mode);
+                self.db_manager
+                    .set_config("approval_mode", mode.as_str())?;
+                if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+                    gate.set_mode(mode).await;
+                }
+                self.send_to(
+                    SERVER_EVENT_SETTINGS_DATA,
+                    self.build_settings_payload(),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE => {
+                let parsed: crate::protocol::CommandApprovalResponsePayload =
+                    serde_json::from_value(payload)?;
+                let handled = if let Some(gate) = self.approval_gate.lock().await.as_ref() {
+                    gate.respond(
+                        &parsed.approval_id,
+                        CommandApprovalDecision {
+                            approved: parsed.approved,
+                            reason: parsed.reason,
+                        },
+                    )
+                    .await
+                } else {
+                    false
+                };
+                if !handled {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": format!("No pending command approval found for id {}", parsed.approval_id)}),
+                        req_id,
+                        Some(client_id),
+                    );
+                }
+                Ok(())
+            }
+            CLIENT_EVENT_GET_APPROVAL_HISTORY => {
+                let parsed: crate::protocol::ApprovalHistoryPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let entries = self.db_manager.list_command_approvals(parsed.limit)?;
+                self.send_to(
+                    SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA,
+                    json!({"entries": entries}),
                     req_id,
                     Some(client_id),
                 );
