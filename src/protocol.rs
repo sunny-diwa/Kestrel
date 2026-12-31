@@ -88,6 +88,9 @@ pub const CLIENT_EVENT_STATS_EXPORT: &str = "stats_export";
 pub const CLIENT_EVENT_STATS_SET_ALARM_ENABLED: &str = "stats_set_alarm_enabled";
 pub const CLIENT_EVENT_STATS_RESET_ALARMS: &str = "stats_reset_alarms";
 pub const CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT: &str = "stats_diagnostics_context";
+pub const CLIENT_EVENT_SET_APPROVAL_MODE: &str = "set_approval_mode";
+pub const CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE: &str = "command_approval_response";
+pub const CLIENT_EVENT_GET_APPROVAL_HISTORY: &str = "get_approval_history";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartPayload {
@@ -259,6 +262,25 @@ pub struct StatsSetAlarmEnabledPayload {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetApprovalModePayload {
+    pub mode: String, // "read_auto_write_approval" | "ask_every_command"
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandApprovalResponsePayload {
+    pub approval_id: String,
+    pub approved: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ApprovalHistoryPayload {
+    #[serde(default = "default_alarm_history_limit")]
+    pub limit: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Server -> Client Event Names
 // ---------------------------------------------------------------------------
@@ -297,6 +319,8 @@ pub const SERVER_EVENT_STATS_ALARM_HISTORY: &str = "stats_alarm_history";
 pub const SERVER_EVENT_STATS_SUMMARY_DATA: &str = "stats_summary_data";
 pub const SERVER_EVENT_STATS_EXPORT_DATA: &str = "stats_export_data";
 pub const SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA: &str = "stats_diagnostics_context_data";
+pub const SERVER_EVENT_COMMAND_APPROVAL_REQUEST: &str = "command_approval_request";
+pub const SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA: &str = "command_approval_history_data";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {

@@ -273,7 +273,24 @@ impl DatabaseManager {
                     timestamp_unix_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_stats_alarm_events_ts
-                    ON stats_alarm_events(timestamp_unix_ms DESC);",
+                    ON stats_alarm_events(timestamp_unix_ms DESC);
+                CREATE TABLE IF NOT EXISTS command_approval_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    approval_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    node TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    command_kind TEXT NOT NULL,
+                    second_pass_verdict TEXT NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    explanation TEXT NOT NULL,
+                    approved INTEGER NOT NULL,
+                    auto_allowed INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    timestamp_unix_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cmd_approval_ts
+                    ON command_approval_log(timestamp_unix_ms DESC);",
             )?;
 
             // Migrate legacy `session_id` column to `thread_id` if present
@@ -846,6 +863,71 @@ impl DatabaseManager {
                     unit: r.get(6)?,
                     message: r.get(7)?,
                     timestamp_unix_ms: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ------------------------------------------------------------------
+    // Command Approval Audit Log
+    // ------------------------------------------------------------------
+
+    pub fn record_command_approval(
+        &self,
+        entry: &crate::command_gate::CommandApprovalLogEntry,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO command_approval_log (
+                approval_id, thread_id, node, command, command_kind, second_pass_verdict,
+                risk_level, explanation, approved, auto_allowed, reason, timestamp_unix_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+            params![
+                entry.approval_id,
+                entry.thread_id,
+                entry.node,
+                entry.command,
+                entry.command_kind,
+                entry.second_pass_verdict,
+                entry.risk_level,
+                entry.explanation,
+                if entry.approved { 1i64 } else { 0i64 },
+                if entry.auto_allowed { 1i64 } else { 0i64 },
+                entry.reason,
+                entry.timestamp_unix_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_command_approvals(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::command_gate::CommandApprovalLogEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT approval_id, thread_id, node, command, command_kind, second_pass_verdict,
+                    risk_level, explanation, approved, auto_allowed, reason, timestamp_unix_ms
+             FROM command_approval_log
+             ORDER BY timestamp_unix_ms DESC, id DESC
+             LIMIT ?1;",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(crate::command_gate::CommandApprovalLogEntry {
+                    approval_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    node: r.get(2)?,
+                    command: r.get(3)?,
+                    command_kind: r.get(4)?,
+                    second_pass_verdict: r.get(5)?,
+                    risk_level: r.get(6)?,
+                    explanation: r.get(7)?,
+                    approved: r.get::<_, i64>(8)? != 0,
+                    auto_allowed: r.get::<_, i64>(9)? != 0,
+                    reason: r.get(10)?,
+                    timestamp_unix_ms: r.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
