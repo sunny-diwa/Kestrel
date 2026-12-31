@@ -287,6 +287,11 @@ impl LlamaManager {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let child = command.spawn()?;
         let mut job = WindowsJobObject::new();
         job.assign_pid(child.id());

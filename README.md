@@ -1,6 +1,6 @@
 # FixAI — Rust Engine (`rust version/`)
 
-A ground-up native Rust rewrite of the FixAI (`iteration_2`) Python LangGraph diagnostic engine, designed for dramatically faster startup, lower memory usage, single-pass security scanning, and zero Python/LangChain runtime overhead.
+A ground-up native Rust rewrite of the FixAI (`iteration_2`) Python LangGraph diagnostic engine supporting **both Windows and Linux**, designed for dramatically faster startup, lower memory usage, single-pass security scanning, and zero Python/LangChain runtime overhead.
 
 It preserves **full wire compatibility** with the existing Electron shell (`python version/iteration_2/electron/`) over the authenticated local WebSocket IPC protocol (`ws://127.0.0.1:<port>`, `.ipc_secret`, constant-time Bearer token auth, and monotonic `WSEnvelope` sequence numbers).
 
@@ -22,8 +22,8 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
 - `state.rs` — `TroubleshooterState`, `Evidence`, `WebSearch`, `HypothesisPhase`, `ConversationDelta`, `apply_delta_to_state()`, `delta_to_state_patch()`, and `build_security_auditor_inputs()` (strictly excludes `user_steering_notes` and user suggestions from security auditors).
 - `guardrails.rs` — Single-pass `RegexSet` pre-execution PowerShell safety scanner plus conservative `classify_script_read_only()` static write/mutation detector.
 - `command_gate.rs` — 4-gate conservative command security pipeline (`ApprovalMode`, `CommandApprovalGate`, independent 2nd-pass LLM read-only verifier without steering notes, fail-closed policy, and plain-English command explanations).
-- `credentials.rs` — OS credential manager integration (`FixAI/APIKey/<provider>`) using Windows Credential Manager on Windows, Keychain on macOS, and an in-memory fallback on Linux.
-- `hardware.rs` — Win32 `GlobalMemoryStatusEx` (16 GB Built-in Offline AI gate), DXGI 64-bit `DedicatedVideoMemory` & vendor detection, battery detection, `GetDiskFreeSpaceExW`, and CUDA/Vulkan/AVX2 probing.
+- `credentials.rs` — OS credential manager integration (`FixAI/APIKey/<provider>`) using Windows Credential Manager on Windows, Keychain on macOS, and Freedesktop Secret Service (`secret-tool` over stdin, zero libdbus build dep) with automatic in-memory fallback on Linux.
+- `hardware.rs` — Win32 `GlobalMemoryStatusEx`/DXGI on Windows and `/proc/meminfo`, `/sys/class/drm`, `/sys/class/power_supply`, `statvfs`, `/proc/cpuinfo`, and CUDA/Vulkan library probing on Linux (16 GB Built-in Offline AI gate).
 - `db.rs` — WAL-mode SQLite database manager with `idx_single_active`, crash-lock reconciliation, `app_config`, `conversation_log`, `conversation_delta`, `command_approval_log`, and native `graph_checkpoints`.
 - `protocol.rs` — Typed `WSEnvelope`, `SequenceCounter`, all client/server event schemas, and `NODE_DISPLAY_NAMES`.
 - `offline_manifest_verifier.rs` — Ed25519 manifest signature verification, streaming SHA-256 validation, Zip-Slip-safe archive extraction, storage upgrade math, and asset downloader.
@@ -35,14 +35,15 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
 - `conversation_handler.rs` — Single-pass steering chat handler and deterministic mock delta extractor.
 - `nodes.rs` — All diagnostic, security-audit, 3-tier rollback, phased execution, and verification nodes, including quote-aware `Invoke-PhaseN` splitting.
 - `graph.rs` — Closed-loop async workflow executor with bounded max-3 parallel `Evidence_SubGraph` workers, Tavily bypass, mandatory interactive pauses, and post-reboot resume.
-- `stats/` — Lightweight native Windows system telemetry & per-metric alarms (inspired by [`exelban/stats`](https://github.com/exelban/stats)):
+- `stats/` — Lightweight native **Windows & Linux** system telemetry & per-metric alarms (inspired by [`exelban/stats`](https://github.com/exelban/stats)):
   - `stats/metrics.rs` — Typed structs & `MetricKind` enum (`cpu_usage_pct`, `memory_usage_pct`, `swap_usage_pct`, `disk_usage_pct`, `disk_read_bytes_per_sec`, `disk_write_bytes_per_sec`, `network_rx_bytes_per_sec`, `network_tx_bytes_per_sec`, `battery_pct`, `gpu_vram_usage_pct`, `cpu_temp_c`, `gpu_temp_c`), plus `SystemTotals` (`process_count`, `thread_count`, `handle_count`) and `HostInfo`.
   - `stats/windows.rs` — Direct Win32/IP Helper/DXGI collectors (`GetSystemTimes`, `GlobalMemoryStatusEx`, `GetLogicalDrives`, `GetDiskFreeSpaceExW`, `IOCTL_DISK_PERFORMANCE`, `GetIfTable2`, `GetSystemPowerStatus`, `IDXGIAdapter3::QueryVideoMemoryInfo`, `GetPerformanceInfo`, opt-in `CreateToolhelp32Snapshot` top processes) with zero PowerShell/WMI spawning.
+  - `stats/linux.rs` — Direct `/proc`, `/sys`, and `statvfs` collectors (`/proc/stat`, `/proc/meminfo`, `/proc/uptime`, `/proc/mounts` + `statvfs`, `/proc/diskstats` whole-disk filtering, `/proc/net/dev`, `/sys/class/power_supply`, `/sys/class/drm`, `/sys/class/hwmon` & `/sys/class/thermal` CPU/GPU temps, `/proc/loadavg` + `/proc/sys/fs/file-nr` totals, opt-in `/proc/<pid>/status` top processes).
   - `stats/alarms.rs` — `AlarmEngine` with `above`/`below` operators, `info`/`warning`/`critical` severities, sustained consecutive-sample debouncing, hysteresis auto-resolution, cooldown throttling, and default rules for every metric.
   - `stats/analytics.rs` — Bounded per-metric rolling window computing `min`, `max`, `avg`, `p95`, `delta`, and `trend` (`rising`/`falling`/`stable`).
-  - `stats/notifications.rs` — Pluggable `AlarmSink` dispatcher (`TracingAlarmSink`, redacted `JsonlFileAlarmSink`, optional `WebhookAlarmSink`, optional `WindowsToastAlarmSink`).
+  - `stats/notifications.rs` — Pluggable `AlarmSink` dispatcher (`TracingAlarmSink`, redacted `JsonlFileAlarmSink`, optional `WebhookAlarmSink`, `WindowsToastAlarmSink`, and Linux `LinuxNotifyAlarmSink` via `notify-send`).
   - `stats/export.rs` — JSON/CSV telemetry export and `build_diagnostic_context()` bridge connecting live alarms & trends directly to FixAI's AI diagnostic nodes.
-  - `stats/service.rs` — Background Tokio polling task (`2s` default interval, bounded 60-sample ring buffer) persisting alarm rules & events in SQLite (`stats_alarm_rules`, `stats_alarm_events`).
+  - `stats/service.rs` — Background Tokio polling task (`2s` default interval, bounded 60-sample ring buffer) using `PlatformStatsCollector` and persisting alarm rules & events in SQLite (`stats_alarm_rules`, `stats_alarm_events`).
 - `server.rs` — Authenticated local WebSocket IPC server (`ws://127.0.0.1:<port>`), including subscriber-only `stats_update` streaming and broadcast `stats_alarm_triggered` / `stats_alarm_resolved` alerts.
 - `main.rs` — CLI entry point (`--dev`, `--server`, `--port`, `--resume-session`, `--mock-issue`, `--inject-exit`, `--db-path`, `--parent-pid`, `--storage-dir`, `--stats-once`, `--stats-watch <SECS>`, `--stats-procs`, `--stats-summary`, `--stats-export <json|csv>`, `--stats-alarms-list`, `--stats-webhook <URL>`).
 
@@ -95,7 +96,8 @@ npm run build    # production bundle in web/dist/
 
 ## Bundled Config (`config/`)
 
-- `command_rules.md` — Editable PowerShell RULE file loaded into command generators and the independent 2nd verify agent (prefers `Get-Command` discovery, bans aliases/obfuscation, enforces read-only-first and fail-closed approval rules).
+- `command_rules.md` — Editable Windows PowerShell RULE file loaded into command generators and the independent 2nd verify agent (prefers `Get-Command` discovery, bans aliases/obfuscation, enforces read-only-first and fail-closed approval rules).
+- `command_rules.linux.md` — Editable Linux bash RULE file loaded on Linux/Unix (prefers `command -v` discovery, `phase_N()` splitting, read-only-first and fail-closed approval rules).
 - `models.dev.fallback.json`
 - `offline_manifest.fallback.json`
 - `offline_manifest.fallback.json.sig`

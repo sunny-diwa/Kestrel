@@ -61,11 +61,11 @@ struct Cli {
     #[arg(long = "storage-dir")]
     storage_dir: Option<PathBuf>,
 
-    /// Print a single JSON snapshot of Windows system stats and exit.
+    /// Print a single JSON snapshot of Windows/Linux system stats and exit.
     #[arg(long = "stats-once")]
     stats_once: bool,
 
-    /// Stream lightweight Windows system stats & alarm alerts every N seconds.
+    /// Stream lightweight Windows/Linux system stats & alarm alerts every N seconds.
     #[arg(long = "stats-watch")]
     stats_watch: Option<u64>,
 
@@ -376,8 +376,12 @@ async fn main() -> Result<()> {
     }
 
     if cli.server || cli.port > 0 {
-        let mut job = WindowsJobObject::new();
-        job.assign_pid(std::process::id());
+        #[cfg(windows)]
+        let _job = {
+            let mut job = WindowsJobObject::new();
+            job.assign_pid(std::process::id());
+            job
+        };
 
         let server = Arc::new(FixAIServer::new(
             Some(db_path),

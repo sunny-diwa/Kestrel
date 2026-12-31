@@ -299,8 +299,16 @@ impl WindowsJobObject {
         if pid == 0 {
             return false;
         }
-        // Child is spawned with `.process_group(0)`, so its PGID equals its PID.
-        self.pgid = Some(pid as libc::pid_t);
+        let target = pid as libc::pid_t;
+        // Safety guard: only track a PID that leads its own isolated process group
+        // distinct from our own PGID and PID, so `killpg` can never kill FixAI or its parent shell.
+        let our_pid = unsafe { libc::getpid() };
+        let our_pgid = unsafe { libc::getpgrp() };
+        let target_pgid = unsafe { libc::getpgid(target) };
+        if target == our_pid || target_pgid != target || target_pgid == our_pgid {
+            return false;
+        }
+        self.pgid = Some(target);
         self.assigned = true;
         true
     }
