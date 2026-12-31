@@ -5,6 +5,7 @@
 //! - `JsonlFileAlarmSink` — append-only redacted JSON-lines audit log (`alarms.jsonl`).
 //! - `WebhookAlarmSink` — optional async HTTP POST webhook (Slack/Discord/ntfy/custom).
 //! - `WindowsToastAlarmSink` — optional non-blocking Windows toast alert.
+//! - `LinuxNotifyAlarmSink` — optional non-blocking Linux `notify-send` desktop alert.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -157,6 +158,59 @@ impl AlarmSink for WindowsToastAlarmSink {
         {
             let _ = event;
         }
+    }
+}
+
+/// Optional native Linux desktop notification sink via `notify-send` (argv-only, no shell).
+pub struct LinuxNotifyAlarmSink;
+
+#[async_trait]
+impl AlarmSink for LinuxNotifyAlarmSink {
+    async fn notify(&self, event: &AlarmEvent) {
+        #[cfg(target_os = "linux")]
+        {
+            let title = if event.kind == "resolved" {
+                "FixAI Stats — Alarm Resolved".to_string()
+            } else {
+                format!("FixAI Stats — {:?} Alarm", event.severity)
+            };
+            let urgency = match event.severity {
+                AlarmSeverity::Critical if event.kind != "resolved" => "critical",
+                AlarmSeverity::Warning if event.kind != "resolved" => "normal",
+                _ => "low",
+            };
+            let body = event.message.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::process::Command::new("notify-send")
+                    .args(["--app-name=FixAI", "--urgency", urgency, "--", &title, &body])
+                    .env_clear()
+                    .envs(crate::runner::build_sanitized_env())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            })
+            .await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = event;
+        }
+    }
+}
+
+/// Return the native desktop notification sink for the current OS, if supported.
+pub fn default_desktop_alarm_sink() -> Option<Arc<dyn AlarmSink>> {
+    #[cfg(windows)]
+    {
+        return Some(Arc::new(WindowsToastAlarmSink));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(Arc::new(LinuxNotifyAlarmSink));
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
     }
 }
 

@@ -15,7 +15,7 @@ use super::analytics::{RollingAnalytics, StatsSummary};
 use super::export::{build_diagnostic_context, export_history_csv, export_history_json};
 use super::metrics::{collect_host_info, HostInfo, StatsSnapshot};
 use super::notifications::{AlarmDispatcher, AlarmSink};
-use super::windows::WindowsStatsCollector;
+use super::PlatformStatsCollector;
 
 /// Configuration for the background stats collector.
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub type StatsEventCallback = Arc<
 >;
 
 struct StatsInner {
-    collector: WindowsStatsCollector,
+    collector: PlatformStatsCollector,
     engine: AlarmEngine,
     analytics: RollingAnalytics,
     history: VecDeque<StatsSnapshot>,
@@ -81,7 +81,7 @@ impl StatsService {
 
         let cap = config.history_capacity.max(1);
         let inner = StatsInner {
-            collector: WindowsStatsCollector::new(),
+            collector: PlatformStatsCollector::new(),
             engine: AlarmEngine::new(rules),
             analytics: RollingAnalytics::new(cap),
             history: VecDeque::with_capacity(cap.min(128)),
