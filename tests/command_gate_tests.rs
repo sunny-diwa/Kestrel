@@ -394,3 +394,168 @@ fn test_db_command_approval_log_round_trip() {
     assert!(!rows[0].auto_allowed);
     assert_eq!(rows[0].reason, "User wanted to inspect first");
 }
+
+#[test]
+fn test_backtick_obfuscation_and_external_exposure_patterns() {
+    use fixai::guardrails::{check_script_guardrails, classify_external_exposure};
+
+    assert!(!check_script_guardrails(Some("I`nvoke-E`xpression $payload")).allowed);
+    assert!(!check_script_guardrails(Some("For`mat-Vo`lume -DriveLetter C")).allowed);
+    assert!(!check_script_guardrails(Some(r#"reg delete "HKLM\SYSTEM\CurrentControlSet" /f"#)).allowed);
+    assert!(!check_script_guardrails(Some("Remove-Item -Recurse C:/Users")).allowed);
+    assert!(!check_script_guardrails(Some("powershell -en SGVsbG8gV29ybGQhISE=")).allowed);
+
+    assert!(!classify_script_read_only("S`et-S`ervice -Name Audiosrv").is_read_only);
+    assert!(!classify_script_read_only("").is_read_only);
+
+    let exposed = [
+        "netsh advfirewall set allprofiles state off",
+        "Set-NetFirewallProfile -Profile Public -Enabled False",
+        "New-NetFirewallRule -DisplayName Temp -Direction Inbound -Action Allow -LocalPort 8080",
+        "netsh interface portproxy add v4tov4 listenport=8080 connectport=80 connectaddress=127.0.0.1",
+        "Enable-PSRemoting -Force",
+        "ufw allow 8080/tcp",
+        "iptables -F",
+        "python3 -m http.server 8000",
+        "docker run --network host nginx",
+        "setenforce 0",
+        "ssh -R 8080:localhost:80 user@example.com",
+    ];
+    for cmd in exposed {
+        let exp = classify_external_exposure(cmd);
+        assert!(exp.opens_external_surface, "Expected exposure detection for `{cmd}`");
+    }
+}
+
+#[tokio::test]
+async fn test_non_mock_missing_llm_fails_closed_and_exposure_requires_reclose() {
+    let no_llm = verify_and_explain_command(
+        "Get-Service -Name Audiosrv",
+        "run_evidence_code",
+        ApprovalMode::ReadAutoWriteApproval,
+        None,
+        false,
+    )
+    .await;
+    assert!(!no_llm.second_pass_checked);
+    assert_eq!(no_llm.command_kind, CommandKind::Write);
+    assert_eq!(no_llm.second_pass_verdict, SecondPassVerdict::UncertainFailClosed);
+    assert!(no_llm.requires_approval);
+
+    // Exposure without reclose_commands MUST be blocked.
+    let bad_exp_llm = StubChatClient {
+        response: Ok(r#"{
+            "is_read_only": false,
+            "confidence": "high",
+            "risk_level": "critical",
+            "explanation": "Opens TCP port 8080 inbound.",
+            "side_effects": ["Opens port 8080"],
+            "concerns": [],
+            "opens_external_surface": true,
+            "is_last_resort": true,
+            "why_no_safer_alternative": "Remote test required",
+            "exposure_scope": "TCP 8080",
+            "reclose_commands": []
+        }"#
+        .to_string()),
+    };
+    let blocked_exp = verify_and_explain_command(
+        "ufw allow 8080/tcp",
+        "script_runner",
+        ApprovalMode::ReadAutoWriteApproval,
+        Some(&bad_exp_llm),
+        false,
+    )
+    .await;
+    assert!(blocked_exp.blocked);
+    assert!(blocked_exp.opens_external_surface);
+
+    // Exposure WITH last-resort justification + reclose_commands requires explicit approval.
+    let ok_exp_llm = StubChatClient {
+        response: Ok(r#"{
+            "is_read_only": false,
+            "confidence": "high",
+            "risk_level": "critical",
+            "explanation": "Temporarily opens TCP port 8080.",
+            "side_effects": ["Opens port 8080"],
+            "concerns": [],
+            "opens_external_surface": true,
+            "is_last_resort": true,
+            "why_no_safer_alternative": "No local loopback option exists for external probe",
+            "exposure_scope": "TCP 8080 inbound",
+            "reclose_commands": ["ufw delete allow 8080/tcp"]
+        }"#
+        .to_string()),
+    };
+    let allowed_exp = verify_and_explain_command(
+        "ufw allow 8080/tcp",
+        "script_runner",
+        ApprovalMode::ReadAutoWriteApproval,
+        Some(&ok_exp_llm),
+        false,
+    )
+    .await;
+    assert!(!allowed_exp.blocked);
+    assert!(allowed_exp.opens_external_surface);
+    assert!(allowed_exp.requires_approval);
+    assert_eq!(allowed_exp.second_pass_verdict, SecondPassVerdict::ExternalExposure);
+    assert_eq!(allowed_exp.reclose_commands, vec!["ufw delete allow 8080/tcp"]);
+}
+
+#[test]
+fn test_network_guards_llama_args_curly_quotes_and_open_exposures_db() {
+    use fixai::command_gate::OpenExposureRecord;
+    use fixai::external_llm_manager::validate_outbound_url;
+    use fixai::graph::route_after_code_output;
+    use fixai::llama_manager::LlamaManager;
+    use fixai::runner::escape_ps_single_quoted;
+    use fixai::state::TroubleshooterState;
+    use serde_json::json;
+    use std::path::Path;
+
+    assert!(validate_outbound_url("http://127.0.0.1:11434/v1", true).is_ok());
+    assert!(validate_outbound_url("https://api.groq.com/openai/v1", false).is_ok());
+    assert!(validate_outbound_url("http://api.groq.com/openai/v1", true).is_err());
+    assert!(validate_outbound_url("http://169.254.169.254/latest/meta-data", true).is_err());
+    assert!(validate_outbound_url("file:///etc/passwd", true).is_err());
+
+    let mgr = LlamaManager::default();
+    let cmd = mgr.build_launch_command(
+        Path::new("llama-server"),
+        Path::new("m.gguf"),
+        8081,
+        "secret-key",
+        99,
+        4096,
+        Some(&["--host=0.0.0.0".into(), "--api-key=".into(), "--bind".into(), "0.0.0.0".into()]),
+    );
+    assert!(!cmd.iter().any(|a| a.contains("0.0.0.0")));
+    assert!(!cmd.iter().any(|a| a.starts_with("--api-key=")));
+
+    let escaped = escape_ps_single_quoted("a'b\u{2019}c");
+    assert_eq!(escaped, "a''b''c");
+
+    let mut st = TroubleshooterState::new("t-deny", "issue");
+    st.execution_output = Some(json!({"exit_code": 99, "fatal": false, "denied_by_user": true, "phase_index": 1}));
+    assert_eq!(route_after_code_output(&st), "END");
+
+    let dir = tempdir().unwrap();
+    let db = DatabaseManager::new(Some(dir.path().join("fixai.db"))).unwrap();
+    db.record_open_exposure(&OpenExposureRecord {
+        exposure_id: "exp-1".to_string(),
+        thread_id: "t-exp".to_string(),
+        node: "script_runner".to_string(),
+        command: "ufw allow 8080/tcp".to_string(),
+        exposure_scope: "TCP 8080".to_string(),
+        why_no_safer_alternative: "Needed temporarily".to_string(),
+        reclose_commands: vec!["ufw delete allow 8080/tcp".to_string()],
+        status: "open".to_string(),
+        notes: String::new(),
+        created_at_ms: 1735689600000,
+        closed_at_ms: None,
+    })
+    .unwrap();
+    assert_eq!(db.list_open_exposures(true).unwrap().len(), 1);
+    db.mark_exposure_status("exp-1", "closed", "done", Some(1735689605000)).unwrap();
+    assert!(db.list_open_exposures(true).unwrap().is_empty());
+}
