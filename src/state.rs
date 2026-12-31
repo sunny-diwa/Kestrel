@@ -69,7 +69,15 @@ fn default_true() -> bool {
 }
 
 fn default_os_name() -> String {
-    "Windows".to_string()
+    if cfg!(windows) {
+        "Windows".to_string()
+    } else if cfg!(target_os = "linux") {
+        "Linux".to_string()
+    } else if cfg!(target_os = "macos") {
+        "macOS".to_string()
+    } else {
+        std::env::consts::OS.to_string()
+    }
 }
 
 fn default_rollback_tier() -> String {

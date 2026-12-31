@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 use crate::command_gate::{
-    load_command_rules, verify_and_explain_command, CommandApprovalGate, CommandApprovalLogEntry,
+    load_active_command_rules, verify_and_explain_command, CommandApprovalGate,
+    CommandApprovalLogEntry,
 };
 use crate::credentials::get_api_key;
 use crate::db::get_program_data_dir;
@@ -21,7 +22,7 @@ use crate::hardware::{detect_hardware, HardwareInfo};
 use crate::llm_factory::{invoke_structured_json, tavily_search, ChatClient};
 use crate::offline_manifest_verifier::compute_file_sha256;
 use crate::runner::{
-    build_powershell_command, get_session_dir, restrict_administrators_acl,
+    build_shell_command, get_session_dir, restrict_administrators_acl,
     run_phase_with_lock_retry, run_phase_with_watchdog, run_tier2_health_gate_and_rollback,
     PhaseJournal, PhaseResult, SubprocessExecutor, DEFAULT_PHASE_TIMEOUT_SECONDS,
     PS_TRANSIENT_LOCK_HELPER, TRANSIENT_LOCK_BACKOFF_SECONDS,
@@ -244,6 +245,15 @@ pub fn classify_rollback_tier(ps_code: Option<&str>) -> &'static str {
         "dism",
         "vssadmin",
         "sfc ",
+        "/boot",
+        "/lib/modules",
+        "modprobe",
+        "apt-get",
+        "apt ",
+        "dpkg",
+        "dnf ",
+        "pacman",
+        "kernel",
     ]
     .iter()
     .any(|m| lower.contains(m))
@@ -261,6 +271,15 @@ pub fn classify_rollback_tier(ps_code: Option<&str>) -> &'static str {
         "stop-service",
         "start-service",
         "set-service",
+        "systemctl ",
+        "nmcli",
+        "iptables",
+        "nft ",
+        "ufw ",
+        "firewall-cmd",
+        "ip link",
+        "ip addr",
+        "ip route",
     ]
     .iter()
     .any(|m| lower.contains(m))
@@ -278,6 +297,16 @@ fn phase_header_re() -> &'static Regex {
 fn phase_call_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?im)\bInvoke-Phase\d+\b\s*;?").unwrap())
+}
+
+fn bash_phase_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?im)^\s*(?:function\s+)?phase_(\d+)\s*(?:\(\s*\))?\s*\{").unwrap())
+}
+
+fn bash_phase_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?im)^\s*phase_\d+\s*;?\s*$").unwrap())
 }
 
 /// Quote-aware brace scanner locating `function Invoke-PhaseN { ... }` blocks.
@@ -399,6 +428,83 @@ pub fn split_script_into_phases(
     }
 
     vec![ps_code.to_string()]
+}
+
+/// Extract bash `phase_N() { ... }` blocks or fall back to PowerShell phase splitting.
+pub fn split_bash_script_into_phases(script: &str, phase_names: &[String]) -> Vec<String> {
+    let re = bash_phase_header_re();
+    let call_re = bash_phase_call_re();
+    let bytes = script.as_bytes();
+    let n = bytes.len();
+    let mut blocks = Vec::new();
+
+    for cap in re.captures_iter(script) {
+        let full = cap.get(0).unwrap();
+        let phase_num = cap[1].to_string();
+        let mut idx = full.end() - 1;
+        let mut depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut end_idx = None;
+
+        while idx < n {
+            let ch = bytes[idx];
+            if in_single {
+                if ch == b'\'' {
+                    in_single = false;
+                }
+            } else if in_double {
+                if ch == b'\\' && idx + 1 < n {
+                    idx += 2;
+                    continue;
+                }
+                if ch == b'"' {
+                    in_double = false;
+                }
+            } else if ch == b'\'' {
+                in_single = true;
+            } else if ch == b'"' {
+                in_double = true;
+            } else if ch == b'{' {
+                depth += 1;
+            } else if ch == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = Some(idx + 1);
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if let Some(end) = end_idx {
+            blocks.push((phase_num, full.start(), end));
+        }
+    }
+
+    if !blocks.is_empty() {
+        let mut parts = Vec::new();
+        let mut cursor = 0usize;
+        for (_, start, end) in &blocks {
+            let outside = &script[cursor..*start];
+            let cleaned = call_re.replace_all(outside, "").trim().to_string();
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
+            }
+            parts.push(script[*start..*end].trim().to_string());
+            cursor = *end;
+        }
+        let tail = call_re.replace_all(&script[cursor..], "").trim().to_string();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+        let defs_only = parts.join("\n");
+        return blocks
+            .iter()
+            .map(|(num, _, _)| format!("set -euo pipefail\n{defs_only}\nphase_{num}"))
+            .collect();
+    }
+
+    split_script_into_phases(script, phase_names, None, false)
 }
 
 pub fn get_program_data_staging_dir(thread_id: &str, deps: &RuntimeDependencies) -> PathBuf {
@@ -745,13 +851,21 @@ pub async fn run_evidence_subgraph(
 ) -> Evidence {
     // 1. generate_evidence_code
     ev.code = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        let rules = load_command_rules();
-        let sys_prompt = format!(
-            "Generate a strictly read-only PowerShell diagnostic snippet. Return code only. \
-             Prefer using Get-Command to confirm the exact available cmdlets/modules instead of guessing. \
-             Use full canonical cmdlet names (no aliases). Pipe multiple commands through '| Format-List | Out-String' \
-             so output isn't dropped.\n\n=== COMMAND RULES ===\n{rules}"
-        );
+        let rules = load_active_command_rules();
+        let sys_prompt = if cfg!(windows) {
+            format!(
+                "Generate a strictly read-only PowerShell diagnostic snippet. Return code only. \
+                 Prefer using Get-Command to confirm the exact available cmdlets/modules instead of guessing. \
+                 Use full canonical cmdlet names (no aliases). Pipe multiple commands through '| Format-List | Out-String' \
+                 so output isn't dropped.\n\n=== COMMAND RULES ===\n{rules}"
+            )
+        } else {
+            format!(
+                "Generate a strictly read-only Linux bash diagnostic snippet. Return code only. \
+                 Prefer using `command -v` to confirm exact available binaries instead of guessing. \
+                 Avoid aliases, writes, sudo, or mutating flags.\n\n=== COMMAND RULES ===\n{rules}"
+            )
+        };
         llm.complete_text(
             &sys_prompt,
             &format!(
@@ -797,9 +911,13 @@ pub async fn run_evidence_subgraph(
     // 3. run_evidence_code (bounded by MAX_EVIDENCE_CONCURRENCY semaphore)
     if ev.security_issues.is_none() {
         let mut exec_code = ev.code.clone();
-        let is_real_ps = deps.subprocess_executor.is_none() && !deps.mock_mode;
-        if is_real_ps && !exec_code.contains("$ErrorActionPreference") {
-            exec_code = format!("$ErrorActionPreference = 'Stop'\n{exec_code}");
+        let is_real_shell = deps.subprocess_executor.is_none() && !deps.mock_mode;
+        if is_real_shell {
+            if cfg!(windows) && !exec_code.contains("$ErrorActionPreference") {
+                exec_code = format!("$ErrorActionPreference = 'Stop'\n{exec_code}");
+            } else if !cfg!(windows) && !exec_code.contains("set -e") {
+                exec_code = format!("set -euo pipefail\n{exec_code}");
+            }
         }
         let exec = get_executor(deps, false);
         match authorize_command_execution(thread_id, "run_evidence_code", &exec_code, deps).await {
@@ -810,7 +928,7 @@ pub async fn run_evidence_subgraph(
             Ok(()) => {
                 let _permit = deps.evidence_semaphore.acquire().await.ok();
                 if let Ok(res) = run_phase_with_watchdog(
-                    build_powershell_command(&exec_code),
+                    build_shell_command(&exec_code),
                     1,
                     1,
                     deps.phase_timeout.min(120.0),
@@ -1130,15 +1248,26 @@ pub async fn node_script_generation(
     deps: &RuntimeDependencies,
 ) -> Value {
     let (ps_code, phases) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        let rules = load_command_rules();
-        let sys_prompt = format!(
-            "Generate conservative, safe, narrow-scope, idempotent Windows PowerShell remediation \
-             code split into multi-line Invoke-Phase1, Invoke-Phase2, etc. Use full canonical cmdlet names \
-             (never aliases) and prefer verifying unfamiliar cmdlets with Get-Command first during diagnostics. \
-             Avoid unrequested deletions or broad system resets. Use -ErrorAction Stop inside try {{ ... }} catch {{ exit 99 }}. \
-             Use exit 1-98 only for pre-mutation checks and exit 100 when a controlled reboot is required.\n\n\
-             === COMMAND RULES ===\n{rules}"
-        );
+        let rules = load_active_command_rules();
+        let sys_prompt = if cfg!(windows) {
+            format!(
+                "Generate conservative, safe, narrow-scope, idempotent Windows PowerShell remediation \
+                 code split into multi-line Invoke-Phase1, Invoke-Phase2, etc. Use full canonical cmdlet names \
+                 (never aliases) and prefer verifying unfamiliar cmdlets with Get-Command first during diagnostics. \
+                 Avoid unrequested deletions or broad system resets. Use -ErrorAction Stop inside try {{ ... }} catch {{ exit 99 }}. \
+                 Use exit 1-98 only for pre-mutation checks and exit 100 when a controlled reboot is required.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        } else {
+            format!(
+                "Generate conservative, safe, narrow-scope, idempotent Linux bash remediation \
+                 code split into multi-line `phase_1() {{ ... }}`, `phase_2() {{ ... }}`, etc. Use `command -v` to confirm \
+                 command availability instead of guessing. Avoid unrequested deletions or broad system resets. \
+                 Use `set -euo pipefail`, exit 1-98 only for pre-mutation checks, exit 99 for fatal errors, \
+                 and exit 100 when a controlled reboot is required.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        };
         match invoke_structured_json::<ScriptGenerationOutput>(
             llm.as_ref(),
             &sys_prompt,
@@ -1281,12 +1410,20 @@ pub async fn node_rollback_info_collector(
     };
 
     let (feasible, capture_script) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        let rules = load_command_rules();
-        let sys_prompt = format!(
-            "Generate a read-only PowerShell pre-repair snapshot script tailored to the rollback tier. \
-             Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
-             === COMMAND RULES ===\n{rules}"
-        );
+        let rules = load_active_command_rules();
+        let sys_prompt = if cfg!(windows) {
+            format!(
+                "Generate a read-only PowerShell pre-repair snapshot script tailored to the rollback tier. \
+                 Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        } else {
+            format!(
+                "Generate a minimal Linux bash pre-repair snapshot script saving affected config/state into the session snapshot dir. \
+                 Prefer `command -v` to confirm exact available commands.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        };
         match invoke_structured_json::<RollbackInfoPlan>(
             llm.as_ref(),
             &sys_prompt,
@@ -1456,12 +1593,16 @@ pub async fn node_rollback_info_runner(
     let is_real_ps = !deps.mock_mode && deps.subprocess_executor.is_none();
     let mut exec_capture = capture_script;
     if is_real_ps {
-        if !exec_capture.contains("$ErrorActionPreference") {
-            exec_capture = format!("$ErrorActionPreference = 'Stop'\n{exec_capture}");
+        if cfg!(windows) {
+            if !exec_capture.contains("$ErrorActionPreference") {
+                exec_capture = format!("$ErrorActionPreference = 'Stop'\n{exec_capture}");
+            }
+            exec_capture = format!(
+                "{exec_capture}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            );
+        } else if !exec_capture.contains("set -e") {
+            exec_capture = format!("set -euo pipefail\n{exec_capture}");
         }
-        exec_capture = format!(
-            "{exec_capture}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
-        );
     }
 
     if let Err(reason) = authorize_command_execution(
@@ -1489,7 +1630,7 @@ pub async fn node_rollback_info_runner(
     }
 
     let result = run_phase_with_watchdog(
-        build_powershell_command(&exec_capture),
+        build_shell_command(&exec_capture),
         1,
         1,
         deps.phase_timeout.min(180.0),
@@ -1593,12 +1734,20 @@ pub async fn node_rollback_code_generation(
         .unwrap_or_else(|| "{}".to_string());
 
     let rollback_code = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        let rules = load_command_rules();
-        let sys_prompt = format!(
-            "Generate an idempotent PowerShell rollback script that restores system state using the provided \
-             pre-repair snapshot. Use full canonical cmdlet names (no aliases) and narrow scope.\n\n\
-             === COMMAND RULES ===\n{rules}"
-        );
+        let rules = load_active_command_rules();
+        let sys_prompt = if cfg!(windows) {
+            format!(
+                "Generate an idempotent PowerShell rollback script that restores system state using the provided \
+                 pre-repair snapshot. Use full canonical cmdlet names (no aliases) and narrow scope.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        } else {
+            format!(
+                "Generate an idempotent Linux bash rollback script that restores system state using the provided \
+                 pre-repair snapshot. Use `command -v` checks and narrow scope.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        };
         llm.complete_text(
             &sys_prompt,
             &format!(
@@ -1768,12 +1917,16 @@ pub async fn node_script_runner(
 
     let exec = get_executor(deps, true);
     let use_wrapper = deps.subprocess_executor.is_none() && !deps.mock_mode;
-    let phase_scripts = split_script_into_phases(
-        ps_code,
-        &state.gen_script_phases,
-        Some(&session_dir),
-        use_wrapper,
-    );
+    let phase_scripts = if cfg!(windows) {
+        split_script_into_phases(
+            ps_code,
+            &state.gen_script_phases,
+            Some(&session_dir),
+            use_wrapper,
+        )
+    } else {
+        split_bash_script_into_phases(ps_code, &state.gen_script_phases)
+    };
     let total_phases = phase_scripts.len();
     let delays: &[f64] = if deps.mock_mode {
         &[0.05, 0.1, 0.2, 0.4, 0.8]
@@ -1790,8 +1943,10 @@ pub async fn node_script_runner(
         let mut phase_script = phase_scripts[idx - 1].clone();
         if use_wrapper {
             let _ = journal.write_phase(idx, "RUNNING");
-            if !phase_script.contains("$ErrorActionPreference") {
+            if cfg!(windows) && !phase_script.contains("$ErrorActionPreference") {
                 phase_script = format!("$ErrorActionPreference = 'Stop'\n{phase_script}");
+            } else if !cfg!(windows) && !phase_script.contains("set -e") {
+                phase_script = format!("set -euo pipefail\n{phase_script}");
             }
         }
         if let Err(reason) = authorize_command_execution(
@@ -1819,7 +1974,7 @@ pub async fn node_script_runner(
             break;
         }
         let res = run_phase_with_lock_retry(
-            build_powershell_command(&phase_script),
+            build_shell_command(&phase_script),
             idx,
             total_phases,
             deps.phase_timeout,
@@ -2026,7 +2181,7 @@ pub async fn node_auto_rollback(
         });
     }
     let res = run_phase_with_watchdog(
-        build_powershell_command(&rb_code),
+        build_shell_command(&rb_code),
         1,
         1,
         deps.phase_timeout,
@@ -2121,12 +2276,20 @@ pub async fn node_verification_code_gen(
     deps: &RuntimeDependencies,
 ) -> Value {
     let (can_verify, verif_code) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        let rules = load_command_rules();
-        let sys_prompt = format!(
-            "Generate a read-only PowerShell verification script returning exit 0 when fixed, non-zero otherwise. \
-             Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
-             === COMMAND RULES ===\n{rules}"
-        );
+        let rules = load_active_command_rules();
+        let sys_prompt = if cfg!(windows) {
+            format!(
+                "Generate a read-only PowerShell verification script returning exit 0 when fixed, non-zero otherwise. \
+                 Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        } else {
+            format!(
+                "Generate a read-only Linux bash verification script returning exit 0 when fixed, non-zero otherwise. \
+                 Prefer `command -v` to confirm exact available commands.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
+        };
         match invoke_structured_json::<VerificationPlan>(
             llm.as_ref(),
             &sys_prompt,
@@ -2265,7 +2428,7 @@ pub async fn node_verification_runner(
         return json!({"verification_output": out, "ready_to_pause": false, "paused_node": Value::Null});
     }
     let out = match run_phase_with_watchdog(
-        build_powershell_command(verif_code),
+        build_shell_command(verif_code),
         1,
         1,
         deps.phase_timeout.min(120.0),

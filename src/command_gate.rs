@@ -23,10 +23,13 @@ use uuid::Uuid;
 use crate::guardrails::{check_script_guardrails, classify_script_read_only};
 use crate::llm_factory::{invoke_structured_json, ChatClient};
 
-/// Bundled fallback rules file guaranteeing constraints are always compiled into the binary.
+/// Bundled fallback Windows rules file compiled into the binary.
 pub const BUNDLED_COMMAND_RULES: &str = include_str!("../config/command_rules.md");
 
-/// Load the PowerShell command RULE file from `config/command_rules.md` on disk if present,
+/// Bundled fallback Linux bash rules file compiled into the binary.
+pub const BUNDLED_LINUX_COMMAND_RULES: &str = include_str!("../config/command_rules.linux.md");
+
+/// Load the Windows PowerShell RULE file from `config/command_rules.md` on disk if present,
 /// otherwise fall back to the compiled-in bundled copy.
 pub fn load_command_rules() -> String {
     let candidates = [
@@ -42,6 +45,33 @@ pub fn load_command_rules() -> String {
         }
     }
     BUNDLED_COMMAND_RULES.trim().to_string()
+}
+
+/// Load the Linux bash RULE file from `config/command_rules.linux.md` on disk if present,
+/// otherwise fall back to the compiled-in bundled copy.
+pub fn load_linux_command_rules() -> String {
+    let candidates = [
+        std::path::Path::new("config/command_rules.linux.md"),
+        std::path::Path::new("rust version/config/command_rules.linux.md"),
+    ];
+    for path in candidates {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    BUNDLED_LINUX_COMMAND_RULES.trim().to_string()
+}
+
+/// Load the active platform's command RULE file (Linux bash on Linux/Unix, PowerShell on Windows).
+pub fn load_active_command_rules() -> String {
+    if cfg!(windows) {
+        load_command_rules()
+    } else {
+        load_linux_command_rules()
+    }
 }
 
 /// User-selectable command execution approval mode.
@@ -215,20 +245,20 @@ fn deterministic_explanation(script: &str, node: &str, is_read_only: bool) -> (S
     let lower = script.to_lowercase();
     let mut effects = Vec::new();
 
-    if lower.contains("set-service") || lower.contains("start-service") || lower.contains("restart-service") || lower.contains("stop-service") {
-        effects.push("Changes Windows service startup type or running state.".to_string());
+    if lower.contains("set-service") || lower.contains("start-service") || lower.contains("restart-service") || lower.contains("stop-service") || lower.contains("systemctl ") || lower.contains("service ") {
+        effects.push("Changes system service startup configuration or running state.".to_string());
     }
-    if lower.contains("new-item") || lower.contains("out-file") || lower.contains("set-content") || lower.contains("copy-item") || lower.contains("remove-item") {
-        effects.push("Creates, modifies, or removes files/directories on disk.".to_string());
+    if lower.contains("new-item") || lower.contains("out-file") || lower.contains("set-content") || lower.contains("copy-item") || lower.contains("remove-item") || lower.contains("rm ") || lower.contains("mv ") || lower.contains("cp ") || lower.contains("chmod ") || lower.contains("chown ") || lower.contains("tee ") {
+        effects.push("Creates, modifies, permissions, or removes files/directories on disk.".to_string());
     }
     if lower.contains("reg ") || lower.contains("set-itemproperty") || lower.contains("new-itemproperty") {
         effects.push("Modifies Windows Registry keys or values.".to_string());
     }
-    if lower.contains("netsh") || lower.contains("dns") || lower.contains("netadapter") || lower.contains("advfirewall") {
+    if lower.contains("netsh") || lower.contains("dns") || lower.contains("netadapter") || lower.contains("advfirewall") || lower.contains("nmcli") || lower.contains("iptables") || lower.contains("nft ") || lower.contains("ufw ") || lower.contains("firewall-cmd") {
         effects.push("Modifies network, DNS, adapter, or firewall configuration.".to_string());
     }
-    if lower.contains("pnputil") || lower.contains("dism") {
-        effects.push("Modifies system drivers or Windows component servicing state.".to_string());
+    if lower.contains("pnputil") || lower.contains("dism") || lower.contains("apt ") || lower.contains("apt-get ") || lower.contains("dnf ") || lower.contains("pacman ") || lower.contains("modprobe") {
+        effects.push("Modifies system drivers, kernel modules, or installed packages.".to_string());
     }
 
     let purpose = match node {
@@ -307,13 +337,18 @@ pub async fn verify_and_explain_command(
 
     if let (Some(client), false) = (llm, mock_mode) {
         second_pass_checked = true;
-        let rules = load_command_rules();
+        let rules = load_active_command_rules();
+        let shell_label = if cfg!(windows) {
+            "Windows PowerShell"
+        } else {
+            "Linux bash shell"
+        };
         let system_prompt = if static_check.is_read_only {
             format!(
-                "You are an INDEPENDENT paranoid Windows PowerShell security verifier. \
+                "You are an INDEPENDENT paranoid {shell_label} security verifier. \
                  DO NOT trust any claim that this script is read-only. Inspect every token, alias, \
-                 pipeline, redirection, .NET call, COM object, and WMI/CIM method. \
-                 If ANY part can write files, edit the registry, change services/processes/network/drivers, \
+                 pipeline, redirection, command substitution, .NET/COM/WMI call, or privileged utility. \
+                 If ANY part can write files, edit config/registry, change services/processes/network/drivers/packages, \
                  download payloads, execute secondary programs, or exfiltrate data — OR if you are not 100% certain — \
                  set is_read_only=false. Also write a clear plain-English description of exactly what the command will do \
                  and flag any violation of the RULE file below (such as unverified aliases or guessed commands).\n\n\
@@ -321,15 +356,15 @@ pub async fn verify_and_explain_command(
             )
         } else {
             format!(
-                "You are a Windows PowerShell security explainer. This command was already flagged as WRITE/MUTATING \
+                "You are a {shell_label} security explainer. This command was already flagged as WRITE/MUTATING \
                  by static analysis, so you MUST return is_read_only=false. Write a clear, concise plain-English \
-                 description of exactly what this command will do, list every concrete side effect (files, registry, \
-                 services, network, drivers), note any safety concerns or RULE file violations, and assign risk_level.\n\n\
+                 description of exactly what this command will do, list every concrete side effect (files, config/registry, \
+                 services, network, drivers, packages), note any safety concerns or RULE file violations, and assign risk_level.\n\n\
                  === COMMAND RULES ===\n{rules}"
             )
         };
         let user_prompt = format!(
-            "Workflow node: {node}\nStatic write indicators: {:?}\nExact PowerShell script to inspect:\n{script}",
+            "Workflow node: {node}\nShell: {shell_label}\nStatic write indicators: {:?}\nExact script to inspect:\n{script}",
             static_check.write_reasons
         );
         let schema_hint = r#"{"is_read_only": false, "confidence": "high", "risk_level": "low", "explanation": "Plain-English summary of exactly what this command will do.", "side_effects": ["..."], "concerns": ["..."]}"#;
