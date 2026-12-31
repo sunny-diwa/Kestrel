@@ -20,10 +20,11 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
 ## Module Architecture (`src/`)
 
 - `state.rs` — `TroubleshooterState`, `Evidence`, `WebSearch`, `HypothesisPhase`, `ConversationDelta`, `apply_delta_to_state()`, `delta_to_state_patch()`, and `build_security_auditor_inputs()` (strictly excludes `user_steering_notes` and user suggestions from security auditors).
-- `guardrails.rs` — Single-pass `RegexSet` pre-execution PowerShell safety scanner.
+- `guardrails.rs` — Single-pass `RegexSet` pre-execution PowerShell safety scanner plus conservative `classify_script_read_only()` static write/mutation detector.
+- `command_gate.rs` — 4-gate conservative command security pipeline (`ApprovalMode`, `CommandApprovalGate`, independent 2nd-pass LLM read-only verifier without steering notes, fail-closed policy, and plain-English command explanations).
 - `credentials.rs` — OS credential manager integration (`FixAI/APIKey/<provider>`) using Windows Credential Manager on Windows, Keychain on macOS, and an in-memory fallback on Linux.
 - `hardware.rs` — Win32 `GlobalMemoryStatusEx` (16 GB Built-in Offline AI gate), DXGI 64-bit `DedicatedVideoMemory` & vendor detection, battery detection, `GetDiskFreeSpaceExW`, and CUDA/Vulkan/AVX2 probing.
-- `db.rs` — WAL-mode SQLite database manager with `idx_single_active`, crash-lock reconciliation, `app_config`, `conversation_log`, `conversation_delta`, and native `graph_checkpoints`.
+- `db.rs` — WAL-mode SQLite database manager with `idx_single_active`, crash-lock reconciliation, `app_config`, `conversation_log`, `conversation_delta`, `command_approval_log`, and native `graph_checkpoints`.
 - `protocol.rs` — Typed `WSEnvelope`, `SequenceCounter`, all client/server event schemas, and `NODE_DISPLAY_NAMES`.
 - `offline_manifest_verifier.rs` — Ed25519 manifest signature verification, streaming SHA-256 validation, Zip-Slip-safe archive extraction, storage upgrade math, and asset downloader.
 - `models_dev_manager.rs` — Dynamic `models.dev` catalog fetcher, 24 h atomic cache, text-model filtering, and bundled fallback (`config/models.dev.fallback.json`).
@@ -44,6 +45,21 @@ It preserves **full wire compatibility** with the existing Electron shell (`pyth
   - `stats/service.rs` — Background Tokio polling task (`2s` default interval, bounded 60-sample ring buffer) persisting alarm rules & events in SQLite (`stats_alarm_rules`, `stats_alarm_events`).
 - `server.rs` — Authenticated local WebSocket IPC server (`ws://127.0.0.1:<port>`), including subscriber-only `stats_update` streaming and broadcast `stats_alarm_triggered` / `stats_alarm_resolved` alerts.
 - `main.rs` — CLI entry point (`--dev`, `--server`, `--port`, `--resume-session`, `--mock-issue`, `--inject-exit`, `--db-path`, `--parent-pid`, `--storage-dir`, `--stats-once`, `--stats-watch <SECS>`, `--stats-procs`, `--stats-summary`, `--stats-export <json|csv>`, `--stats-alarms-list`, `--stats-webhook <URL>`).
+
+## Conservative Command Security & Approval Modes
+
+Every PowerShell execution site (`run_evidence_code`, `rollback_info_runner`, `script_runner`, `auto_rollback`, `verification_runner`) passes through a 4-gate pipeline before anything runs:
+
+1. **Static Banned Guardrails** — Blocks catastrophic patterns outright (cannot be overridden by user or LLM).
+2. **Static Read/Write Classifier** — Any match against `WRITE_MUTATION_PATTERNS` marks the command as `write`; no LLM can downgrade a static write to read-only.
+3. **Independent 2nd-Pass LLM Verification & Explanation** — A separate paranoid LLM chat (with **zero** generator reasoning or `user_steering_notes`) verifies whether the command is strictly read-only and produces a plain-English `explanation`, `side_effects`, `risk_level`, and `concerns`. Fails closed: any error, parse failure, non-`"high"` confidence, or non-empty `concerns` marks the command as `write`.
+4. **User-Selectable Approval Mode** (persisted in SQLite `app_config["approval_mode"]` and logged in `command_approval_log`):
+   - `read_auto_write_approval` *(default)* — Only double-verified read-only commands auto-run; every write or uncertain command pauses for explicit user approval with the plain-English explanation.
+   - `ask_every_command` — Every single read and write command requires explicit per-command approval.
+
+**Approval IPC Events:**
+- Client → Server: `set_approval_mode` (`{ mode }`), `command_approval_response` (`{ approval_id, approved, reason? }`), `get_approval_history` (`{ limit? }`).
+- Server → Client: `command_approval_request`, `command_approval_history_data`.
 
 ## Windows Stats & Alarms IPC Events
 

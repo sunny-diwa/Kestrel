@@ -25,7 +25,8 @@ pub const BANNED_PATTERNS: &[&str] = &[
 ];
 
 pub const WRITE_MUTATION_PATTERNS: &[&str] = &[
-    r"(?i)\b(set|new|remove|add|clear|stop|start|restart|suspend|resume|enable|disable|reset|restore|install|uninstall|update|rename|move|copy|export|import|register|unregister|revoke|grant|block|unblock|repair|mount|dismount|initialize|format|optimize|compress|expand)-[a-z][a-z0-9]*\b",
+    r"(?i)\b(set|new|remove|add|clear|stop|start|restart|suspend|resume|enable|disable|reset|restore|install|uninstall|update|rename|move|copy|export|import|register|unregister|revoke|grant|block|unblock|repair|mount|dismount|initialize|optimize|compress|expand)-[a-z][a-z0-9]*\b",
+    r"(?i)\bformat-(volume|disk|partition|vhd)\b",
     r"(?i)\b(out-file|tee-object|write-eventlog|write-volumeCache|send-mailmessage|start-process|start-job|invoke-webrequest|invoke-restmethod|invoke-wmimethod|invoke-cimmethod|invoke-command|invoke-expression|enter-pssession|add-type|new-object)\b",
     r"(?i)\b(iex|iwr|irm|curl|wget|del|erase|rmdir|rd|mkdir|md|xcopy|robocopy|mv|cp|rm|ri|ni|si|sp|rp)\b",
     r"(?i)\breg(\.exe)?\s+(add|delete|import|copy|restore|load|unload|save)\b",
