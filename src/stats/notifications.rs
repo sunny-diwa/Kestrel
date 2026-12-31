@@ -131,8 +131,8 @@ impl AlarmSink for WindowsToastAlarmSink {
             } else {
                 format!("FixAI Stats — {:?} Alarm", event.severity)
             };
-            let body = event.message.replace('\'', "''");
-            let safe_title = title.replace('\'', "''");
+            let body = crate::runner::escape_ps_single_quoted(&event.message);
+            let safe_title = crate::runner::escape_ps_single_quoted(&title);
             let script = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
                  $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \

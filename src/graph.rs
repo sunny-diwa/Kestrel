@@ -180,7 +180,23 @@ pub fn route_after_code_output(state: &TroubleshooterState) -> &'static str {
         .and_then(|o| o.get("retryable"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let denied_by_user = state
+        .execution_output
+        .as_ref()
+        .and_then(|o| o.get("denied_by_user"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let phase_index = state
+        .execution_output
+        .as_ref()
+        .and_then(|o| o.get("phase_index"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
 
+    // If the user denied Phase 1 before it executed, do NOT trigger auto_rollback.
+    if denied_by_user && phase_index == 1 {
+        return "END";
+    }
     if exit_code == 0 && !fatal {
         return steering_override(state).unwrap_or("verification_code_gen");
     }

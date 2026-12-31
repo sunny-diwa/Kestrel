@@ -12,7 +12,9 @@ use uuid::Uuid;
 use fixai::db::{get_app_data_dir, get_default_db_path, DatabaseManager};
 use fixai::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
 use fixai::nodes::RuntimeDependencies;
-use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal, WindowsJobObject};
+#[cfg(windows)]
+use fixai::runner::WindowsJobObject;
+use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal};
 use fixai::llm_factory::{
     arun_smoke_test, load_dotenv_if_present, resolve_groq_base_url, resolve_groq_model,
 };

@@ -112,6 +112,17 @@ pub struct PhaseResult {
     pub reason: String,
     pub phase_index: usize,
     pub duration_seconds: f64,
+    #[serde(default)]
+    pub denied_by_user: bool,
+}
+
+/// Escape ASCII and Unicode PowerShell curly single-quote delimiters for safe single-quoted interpolation.
+pub fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+        .replace('\u{2018}', "''")
+        .replace('\u{2019}', "''")
+        .replace('\u{201A}', "''")
+        .replace('\u{201B}', "''")
 }
 
 /// Return a copy of the environment with LangChain/LangSmith and API secrets stripped.
@@ -373,7 +384,25 @@ pub fn get_session_dir(thread_id: &str, base_dir: Option<&Path>) -> PathBuf {
     let root = base_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(get_app_data_dir);
-    root.join("sessions").join(thread_id)
+    let safe_id = if crate::db::is_safe_thread_id(thread_id) {
+        thread_id.to_string()
+    } else {
+        let mut cleaned = thread_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        if cleaned.is_empty() {
+            cleaned = "invalid-session".to_string();
+        }
+        cleaned
+    };
+    root.join("sessions").join(safe_id)
 }
 
 /// Manages per-session `phase.txt` state journaling and secret-redacted `log.txt`.
@@ -666,6 +695,7 @@ pub async fn run_phase_with_watchdog(
         reason,
         phase_index,
         duration_seconds,
+        denied_by_user: false,
     })
 }
 
@@ -840,10 +870,10 @@ pub fn build_reboot_resume_task_script(
     app_executable: &str,
     interactive_user: Option<&str>,
 ) -> String {
-    let escaped_exe = app_executable.replace('\'', "''");
-    let escaped_tid = thread_id.replace('\'', "''");
+    let escaped_exe = escape_ps_single_quoted(app_executable);
+    let escaped_tid = escape_ps_single_quoted(thread_id);
     let user_expr = if let Some(u) = interactive_user {
-        format!("$user = '{}'", u.replace('\'', "''"))
+        format!("$user = '{}'", escape_ps_single_quoted(u))
     } else {
         "$user = \"$env:USERDOMAIN\\$env:USERNAME\"".to_string()
     };
