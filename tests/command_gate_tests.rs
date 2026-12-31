@@ -3,8 +3,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use fixai::command_gate::{
-    verify_and_explain_command, ApprovalMode, CommandApprovalDecision, CommandApprovalGate,
-    CommandApprovalLogEntry, CommandKind, SecondPassVerdict,
+    load_command_rules, verify_and_explain_command, ApprovalMode, CommandApprovalDecision,
+    CommandApprovalGate, CommandApprovalLogEntry, CommandKind, SecondPassVerdict,
 };
 use fixai::db::DatabaseManager;
 use fixai::guardrails::classify_script_read_only;
@@ -28,6 +28,19 @@ impl ChatClient for StubChatClient {
             Err(e) => Err(anyhow!("{e}")),
         }
     }
+}
+
+#[test]
+fn test_command_rules_file_loaded_and_mentions_get_command() {
+    let rules = load_command_rules();
+    assert!(!rules.trim().is_empty());
+    assert!(rules.contains("Get-Command"));
+    assert!(rules.contains("powershell.exe"));
+
+    let discovery = classify_script_read_only(
+        "Get-Command -Verb Get -Noun *Audio* | Select-Object Name, ModuleName, CommandType",
+    );
+    assert!(discovery.is_read_only, "Expected Get-Command discovery to be read-only");
 }
 
 #[test]

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 use crate::command_gate::{
-    verify_and_explain_command, CommandApprovalGate, CommandApprovalLogEntry,
+    load_command_rules, verify_and_explain_command, CommandApprovalGate, CommandApprovalLogEntry,
 };
 use crate::credentials::get_api_key;
 use crate::db::get_program_data_dir;
@@ -745,9 +745,15 @@ pub async fn run_evidence_subgraph(
 ) -> Evidence {
     // 1. generate_evidence_code
     ev.code = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
-        llm.complete_text(
+        let rules = load_command_rules();
+        let sys_prompt = format!(
             "Generate a strictly read-only PowerShell diagnostic snippet. Return code only. \
-             Pipe multiple commands through '| Format-List | Out-String' so output isn't dropped.",
+             Prefer using Get-Command to confirm the exact available cmdlets/modules instead of guessing. \
+             Use full canonical cmdlet names (no aliases). Pipe multiple commands through '| Format-List | Out-String' \
+             so output isn't dropped.\n\n=== COMMAND RULES ===\n{rules}"
+        );
+        llm.complete_text(
+            &sys_prompt,
             &format!(
                 "Task: {}\nPrevious security feedback: {}",
                 ev.task,
@@ -1124,12 +1130,18 @@ pub async fn node_script_generation(
     deps: &RuntimeDependencies,
 ) -> Value {
     let (ps_code, phases) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
+        let rules = load_command_rules();
+        let sys_prompt = format!(
+            "Generate conservative, safe, narrow-scope, idempotent Windows PowerShell remediation \
+             code split into multi-line Invoke-Phase1, Invoke-Phase2, etc. Use full canonical cmdlet names \
+             (never aliases) and prefer verifying unfamiliar cmdlets with Get-Command first during diagnostics. \
+             Avoid unrequested deletions or broad system resets. Use -ErrorAction Stop inside try {{ ... }} catch {{ exit 99 }}. \
+             Use exit 1-98 only for pre-mutation checks and exit 100 when a controlled reboot is required.\n\n\
+             === COMMAND RULES ===\n{rules}"
+        );
         match invoke_structured_json::<ScriptGenerationOutput>(
             llm.as_ref(),
-            "Generate conservative, safe, narrow-scope, idempotent Windows PowerShell remediation \
-             code split into multi-line Invoke-Phase1, Invoke-Phase2, etc. Avoid unrequested deletions \
-             or broad system resets. Use -ErrorAction Stop inside try { ... } catch { exit 99 }. \
-             Use exit 1-98 only for pre-mutation checks and exit 100 when a controlled reboot is required.",
+            &sys_prompt,
             &format!(
                 "Solution: {:?}\nUser steering notes: {:?}\nKnown facts: {:?}\nSecurity feedback: {}\nPrevious execution output: {:?}",
                 state.current_solution,
@@ -1269,9 +1281,15 @@ pub async fn node_rollback_info_collector(
     };
 
     let (feasible, capture_script) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
+        let rules = load_command_rules();
+        let sys_prompt = format!(
+            "Generate a read-only PowerShell pre-repair snapshot script tailored to the rollback tier. \
+             Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
+             === COMMAND RULES ===\n{rules}"
+        );
         match invoke_structured_json::<RollbackInfoPlan>(
             llm.as_ref(),
-            "Generate a read-only PowerShell pre-repair snapshot script tailored to the rollback tier.",
+            &sys_prompt,
             &format!(
                 "Rollback Tier: {}\nSession Snapshot Dir: {}\nTier 3 Staging Dir: {}\nKnown facts: {:?}\nPrevious security feedback: {}\nRemediation Script:\n{}",
                 state.rollback_tier,
@@ -1575,8 +1593,14 @@ pub async fn node_rollback_code_generation(
         .unwrap_or_else(|| "{}".to_string());
 
     let rollback_code = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
+        let rules = load_command_rules();
+        let sys_prompt = format!(
+            "Generate an idempotent PowerShell rollback script that restores system state using the provided \
+             pre-repair snapshot. Use full canonical cmdlet names (no aliases) and narrow scope.\n\n\
+             === COMMAND RULES ===\n{rules}"
+        );
         llm.complete_text(
-            "Generate an idempotent PowerShell rollback script that restores system state using the provided pre-repair snapshot.",
+            &sys_prompt,
             &format!(
                 "Rollback Tier: {}\nSnapshot: {snap_json}\nPrevious security feedback: {}\nRemediation Script:\n{}",
                 state.rollback_tier,
@@ -2097,9 +2121,15 @@ pub async fn node_verification_code_gen(
     deps: &RuntimeDependencies,
 ) -> Value {
     let (can_verify, verif_code) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
+        let rules = load_command_rules();
+        let sys_prompt = format!(
+            "Generate a read-only PowerShell verification script returning exit 0 when fixed, non-zero otherwise. \
+             Use full canonical cmdlet names (no aliases) and prefer Get-Command to confirm exact commands.\n\n\
+             === COMMAND RULES ===\n{rules}"
+        );
         match invoke_structured_json::<VerificationPlan>(
             llm.as_ref(),
-            "Generate a read-only PowerShell verification script returning exit 0 when fixed, non-zero otherwise.",
+            &sys_prompt,
             &format!(
                 "Problem: {:?}\nSolution applied: {:?}\nPrevious security feedback: {}",
                 state.exact_problem,

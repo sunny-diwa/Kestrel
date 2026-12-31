@@ -95,6 +95,7 @@ npm run build    # production bundle in web/dist/
 
 ## Bundled Config (`config/`)
 
+- `command_rules.md` — Editable PowerShell RULE file loaded into command generators and the independent 2nd verify agent (prefers `Get-Command` discovery, bans aliases/obfuscation, enforces read-only-first and fail-closed approval rules).
 - `models.dev.fallback.json`
 - `offline_manifest.fallback.json`
 - `offline_manifest.fallback.json.sig`

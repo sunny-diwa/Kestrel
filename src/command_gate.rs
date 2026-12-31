@@ -23,6 +23,27 @@ use uuid::Uuid;
 use crate::guardrails::{check_script_guardrails, classify_script_read_only};
 use crate::llm_factory::{invoke_structured_json, ChatClient};
 
+/// Bundled fallback rules file guaranteeing constraints are always compiled into the binary.
+pub const BUNDLED_COMMAND_RULES: &str = include_str!("../config/command_rules.md");
+
+/// Load the PowerShell command RULE file from `config/command_rules.md` on disk if present,
+/// otherwise fall back to the compiled-in bundled copy.
+pub fn load_command_rules() -> String {
+    let candidates = [
+        std::path::Path::new("config/command_rules.md"),
+        std::path::Path::new("rust version/config/command_rules.md"),
+    ];
+    for path in candidates {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    BUNDLED_COMMAND_RULES.trim().to_string()
+}
+
 /// User-selectable command execution approval mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -286,18 +307,26 @@ pub async fn verify_and_explain_command(
 
     if let (Some(client), false) = (llm, mock_mode) {
         second_pass_checked = true;
+        let rules = load_command_rules();
         let system_prompt = if static_check.is_read_only {
-            "You are an INDEPENDENT paranoid Windows PowerShell security verifier. \
-             DO NOT trust any claim that this script is read-only. Inspect every token, alias, \
-             pipeline, redirection, .NET call, COM object, and WMI/CIM method. \
-             If ANY part can write files, edit the registry, change services/processes/network/drivers, \
-             download payloads, execute secondary programs, or exfiltrate data — OR if you are not 100% certain — \
-             set is_read_only=false. Also write a clear plain-English explanation of exactly what the command will do."
+            format!(
+                "You are an INDEPENDENT paranoid Windows PowerShell security verifier. \
+                 DO NOT trust any claim that this script is read-only. Inspect every token, alias, \
+                 pipeline, redirection, .NET call, COM object, and WMI/CIM method. \
+                 If ANY part can write files, edit the registry, change services/processes/network/drivers, \
+                 download payloads, execute secondary programs, or exfiltrate data — OR if you are not 100% certain — \
+                 set is_read_only=false. Also write a clear plain-English description of exactly what the command will do \
+                 and flag any violation of the RULE file below (such as unverified aliases or guessed commands).\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
         } else {
-            "You are a Windows PowerShell security explainer. This command was already flagged as WRITE/MUTATING \
-             by static analysis, so you MUST return is_read_only=false. Write a clear, concise plain-English \
-             explanation of exactly what this command will do, list every concrete side effect (files, registry, \
-             services, network, drivers), note any safety concerns, and assign risk_level."
+            format!(
+                "You are a Windows PowerShell security explainer. This command was already flagged as WRITE/MUTATING \
+                 by static analysis, so you MUST return is_read_only=false. Write a clear, concise plain-English \
+                 description of exactly what this command will do, list every concrete side effect (files, registry, \
+                 services, network, drivers), note any safety concerns or RULE file violations, and assign risk_level.\n\n\
+                 === COMMAND RULES ===\n{rules}"
+            )
         };
         let user_prompt = format!(
             "Workflow node: {node}\nStatic write indicators: {:?}\nExact PowerShell script to inspect:\n{script}",
@@ -307,7 +336,7 @@ pub async fn verify_and_explain_command(
 
         match invoke_structured_json::<SecondPassLlmResponse>(
             client,
-            system_prompt,
+            &system_prompt,
             &user_prompt,
             schema_hint,
         )
