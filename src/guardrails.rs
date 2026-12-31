@@ -24,9 +24,29 @@ pub const BANNED_PATTERNS: &[&str] = &[
     r"(?i)\bvssadmin\s+delete\s+shadows\b",
 ];
 
+pub const WRITE_MUTATION_PATTERNS: &[&str] = &[
+    r"(?i)\b(set|new|remove|add|clear|stop|start|restart|suspend|resume|enable|disable|reset|restore|install|uninstall|update|rename|move|copy|export|import|register|unregister|revoke|grant|block|unblock|repair|mount|dismount|initialize|format|optimize|compress|expand)-[a-z][a-z0-9]*\b",
+    r"(?i)\b(out-file|tee-object|write-eventlog|write-volumeCache|send-mailmessage|start-process|start-job|invoke-webrequest|invoke-restmethod|invoke-wmimethod|invoke-cimmethod|invoke-command|invoke-expression|enter-pssession|add-type|new-object)\b",
+    r"(?i)\b(iex|iwr|irm|curl|wget|del|erase|rmdir|rd|mkdir|md|xcopy|robocopy|mv|cp|rm|ri|ni|si|sp|rp)\b",
+    r"(?i)\breg(\.exe)?\s+(add|delete|import|copy|restore|load|unload|save)\b",
+    r"(?i)\bsc(\.exe)?\s+(config|start|stop|delete|create|failure|sdset|pause|continue)\b",
+    r"(?i)\bschtasks(\.exe)?\s+/(create|delete|change|run|end)\b",
+    r"(?i)\bpnputil(\.exe)?\s+/(add-driver|delete-driver|enable-device|disable-device|restart-device|install)\b",
+    r"(?i)\b(netsh|dism|bcdedit|icacls|takeown|cacls|attrib|bitsadmin|certutil|mshta|rundll32|regsvr32|shutdown)(\.exe)?\b",
+    r"(?i)\bsfc(\.exe)?\s+/scannow\b",
+    r"(?i)\bwmic(\.exe)?\b.*\bcall\b",
+    r"(?i)\b(powershell|pwsh|cmd)(\.exe)?\b",
+    r"(?i)(?:>>?|[12*]>>?)\s*[^\s>=]",
+    r"(?i)\[system\.io\.(file|directory|path)\]::(write|append|delete|create|move|copy)",
+    r"(?i)\.(delete|create|setvalue|put|invoke|kill|terminate|start|stop)\s*\(",
+    r"(?m)(?:^|[;&|]\s*)&\s+",
+];
+
 struct CompiledGuardrails {
     set: RegexSet,
     regexes: Vec<Regex>,
+    write_set: RegexSet,
+    write_regexes: Vec<Regex>,
 }
 
 fn compiled() -> &'static CompiledGuardrails {
@@ -37,8 +57,70 @@ fn compiled() -> &'static CompiledGuardrails {
             .iter()
             .map(|p| Regex::new(p).expect("valid banned regex"))
             .collect();
-        CompiledGuardrails { set, regexes }
+        let write_set = RegexSet::new(WRITE_MUTATION_PATTERNS).expect("valid write regex set");
+        let write_regexes = WRITE_MUTATION_PATTERNS
+            .iter()
+            .map(|p| Regex::new(p).expect("valid write regex"))
+            .collect();
+        CompiledGuardrails {
+            set,
+            regexes,
+            write_set,
+            write_regexes,
+        }
     })
+}
+
+/// Result of conservative static read-only vs. write/mutation analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticReadOnlyCheck {
+    pub is_read_only: bool,
+    #[serde(default)]
+    pub write_reasons: Vec<String>,
+}
+
+/// Conservatively determine whether a PowerShell script is strictly read-only.
+///
+/// Any match against `BANNED_PATTERNS` or `WRITE_MUTATION_PATTERNS` marks the script
+/// as NOT read-only (an LLM can never downgrade a static write match back to read-only).
+pub fn classify_script_read_only(script: &str) -> StaticReadOnlyCheck {
+    if script.trim().is_empty() {
+        return StaticReadOnlyCheck {
+            is_read_only: true,
+            write_reasons: Vec::new(),
+        };
+    }
+
+    let banned = check_script_guardrails(Some(script));
+    if !banned.allowed {
+        return StaticReadOnlyCheck {
+            is_read_only: false,
+            write_reasons: banned.violations,
+        };
+    }
+
+    let guard = compiled();
+    let matches = guard.write_set.matches(script);
+    if !matches.matched_any() {
+        return StaticReadOnlyCheck {
+            is_read_only: true,
+            write_reasons: Vec::new(),
+        };
+    }
+
+    let mut write_reasons = Vec::new();
+    for idx in matches.into_iter() {
+        let snippet = guard.write_regexes[idx]
+            .find(script)
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        write_reasons.push(format!("Detected write/exec indicator `{snippet}`"));
+    }
+
+    StaticReadOnlyCheck {
+        is_read_only: false,
+        write_reasons,
+    }
 }
 
 /// Returned when a PowerShell script violates static safety guardrails.

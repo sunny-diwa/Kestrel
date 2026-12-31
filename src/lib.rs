@@ -4,6 +4,7 @@
 //! focused on minimal memory footprint, single-pass regex guardrails, direct SQLite WAL
 //! checkpointing, and low-latency Tokio async WebSocket IPC.
 
+pub mod command_gate;
 pub mod conversation_handler;
 pub mod credentials;
 pub mod db;
