@@ -254,10 +254,9 @@ impl FixAIServer {
         }))?;
         let tmp = self.ipc_secret_path.with_extension("tmp");
         fs::write(&tmp, payload)?;
+        restrict_administrators_acl(&tmp, false);
         fs::rename(&tmp, &self.ipc_secret_path)?;
-        if self.ipc_secret_path.starts_with(get_program_data_dir()) {
-            restrict_administrators_acl(&self.ipc_secret_path, false);
-        }
+        restrict_administrators_acl(&self.ipc_secret_path, false);
         Ok(())
     }
 

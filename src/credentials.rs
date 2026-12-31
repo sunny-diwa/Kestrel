@@ -1,7 +1,8 @@
 //! Credential Manager integration under `FixAI/APIKey/<provider>`.
 //!
 //! Uses native Windows Credential Manager on Windows, macOS Keychain on macOS,
-//! and an in-memory fallback store on Linux / headless test environments.
+//! Freedesktop Secret Service (`secret-tool` over stdin, zero libdbus build dep) on Linux
+//! with automatic fallback to an in-memory store for headless/container environments.
 
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::collections::HashMap;
@@ -59,8 +60,77 @@ fn fallback_store() -> &'static Mutex<HashMap<String, String>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(target_os = "linux")]
+fn secret_tool_write(target: &str, secret: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let label = format!("FixAI ({target})");
+    let Ok(mut child) = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label",
+            &label,
+            "service",
+            CREDENTIAL_USERNAME,
+            "target",
+            target,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(secret.as_bytes()).is_err() {
+            let _ = child.kill();
+            return false;
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn secret_tool_get(target: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let output = Command::new("secret-tool")
+        .args(["lookup", "service", CREDENTIAL_USERNAME, "target", target])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn secret_tool_delete(target: &str) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("secret-tool")
+        .args(["clear", "service", CREDENTIAL_USERNAME, "target", target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 fn backend_write(target: &str, secret: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if secret_tool_write(target, secret) {
+            return Ok(());
+        }
+    }
     let mut guard = fallback_store().lock().expect("credential store lock");
     guard.insert(target.to_string(), secret.to_string());
     Ok(())
@@ -68,6 +138,12 @@ fn backend_write(target: &str, secret: &str) -> Result<()> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn backend_get(target: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(val) = secret_tool_get(target) {
+            return Some(val);
+        }
+    }
     let guard = fallback_store().lock().expect("credential store lock");
     let val = guard.get(target)?.trim().to_string();
     if val.is_empty() {
@@ -79,8 +155,14 @@ fn backend_get(target: &str) -> Option<String> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn backend_delete(target: &str) -> bool {
+    let mut deleted = false;
+    #[cfg(target_os = "linux")]
+    {
+        deleted |= secret_tool_delete(target);
+    }
     let mut guard = fallback_store().lock().expect("credential store lock");
-    guard.remove(target).is_some()
+    deleted |= guard.remove(target).is_some();
+    deleted
 }
 
 /// Store an API key or bearer token in the OS Credential Manager.

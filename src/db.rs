@@ -65,7 +65,7 @@ pub struct CrashLockStatus {
     pub orphaned_session: Option<SessionRecord>,
 }
 
-/// Return the FixAI local application data directory (`%LOCALAPPDATA%\FixAI` or `FIXAI_STORAGE_DIR`).
+/// Return the FixAI local application data directory (`%LOCALAPPDATA%\FixAI`, `$XDG_DATA_HOME/FixAI`, or `FIXAI_STORAGE_DIR`).
 pub fn get_app_data_dir() -> PathBuf {
     if let Ok(override_dir) = env::var("FIXAI_STORAGE_DIR") {
         let trimmed = override_dir.trim();
@@ -75,6 +75,12 @@ pub fn get_app_data_dir() -> PathBuf {
     }
     if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
         let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("FixAI");
+        }
+    }
+    if let Ok(xdg_data) = env::var("XDG_DATA_HOME") {
+        let trimmed = xdg_data.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("FixAI");
         }
@@ -195,9 +201,19 @@ impl DatabaseManager {
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create DB directory {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(&resolved)
             .with_context(|| format!("Failed to open SQLite database {}", resolved.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
              PRAGMA synchronous=FULL;

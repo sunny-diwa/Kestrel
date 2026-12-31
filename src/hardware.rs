@@ -7,7 +7,10 @@
 //! - Free disk space via Win32 `GetDiskFreeSpaceExW`.
 //! - CUDA 13/12, Vulkan, and AVX2 availability.
 //!
-//! On non-Windows hosts provides safe deterministic fallbacks so tests and dev builds run cleanly.
+//! On Linux queries `/proc/meminfo`, `/sys/class/drm`, `/sys/class/power_supply`, `statvfs`,
+//! `/proc/cpuinfo`, and standard library paths for CUDA/Vulkan.
+//!
+//! On other hosts provides safe deterministic fallbacks so tests and dev builds run cleanly.
 
 use std::path::Path;
 
@@ -320,7 +323,190 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// Parse `MemTotal` (in bytes) from Linux `/proc/meminfo`.
+pub fn parse_meminfo_total_bytes(contents: &str) -> u64 {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            return kb.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+/// Return `true` if Linux `/proc/cpuinfo` advertises AVX2 instruction support.
+pub fn parse_cpuinfo_has_avx2(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        if let Some((_, rest)) = line.split_once(':') {
+            let lower = line.to_lowercase();
+            if lower.starts_with("flags") {
+                return rest.split_whitespace().any(|f| f == "avx2");
+            }
+        }
+        false
+    })
+}
+
+/// Parse a hex PCI vendor or device ID from sysfs (e.g. `"0x10de"` -> `Some(0x10DE)`).
+pub fn parse_pci_hex_id(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn find_existing_path(target: Option<&Path>) -> PathBuf {
+        if let Some(p) = target {
+            let mut cur = p;
+            loop {
+                if cur.exists() {
+                    return cur.to_path_buf();
+                }
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+        PathBuf::from("/")
+    }
+
+    fn lib_exists_any(candidates: &[&str]) -> bool {
+        candidates.iter().any(|p| Path::new(p).exists())
+    }
+
+    pub fn query_system_ram_bytes() -> anyhow::Result<u64> {
+        let txt = fs::read_to_string("/proc/meminfo")?;
+        Ok(parse_meminfo_total_bytes(&txt))
+    }
+
+    pub fn query_dxgi_adapters() -> anyhow::Result<Vec<GPUInfo>> {
+        let entries = match fs::read_dir("/sys/class/drm") {
+            Ok(e) => e,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut gpus = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let dev_dir = entry.path().join("device");
+            let Some(vendor_id) = fs::read_to_string(dev_dir.join("vendor"))
+                .ok()
+                .and_then(|s| parse_pci_hex_id(&s))
+            else {
+                continue;
+            };
+            let device_id = fs::read_to_string(dev_dir.join("device"))
+                .ok()
+                .and_then(|s| parse_pci_hex_id(&s))
+                .unwrap_or(0);
+            let vram_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let gtt_bytes = fs::read_to_string(dev_dir.join("mem_info_gtt_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let driver = fs::read_to_string(dev_dir.join("uevent"))
+                .ok()
+                .and_then(|txt| {
+                    txt.lines()
+                        .find_map(|l| l.strip_prefix("DRIVER=").map(|s| s.trim().to_string()))
+                })
+                .unwrap_or_default();
+            let vname = vendor_name_from_id(vendor_id);
+            let desc = if driver.is_empty() {
+                format!("{vname} GPU (0x{device_id:04x})")
+            } else {
+                format!("{vname} GPU ({driver} 0x{device_id:04x})")
+            };
+            gpus.push(classify_gpu(&desc, vendor_id, device_id, vram_bytes, gtt_bytes, 0));
+        }
+        Ok(gpus)
+    }
+
+    pub fn query_battery_present() -> anyhow::Result<bool> {
+        let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+            return Ok(false);
+        };
+        for entry in entries.flatten() {
+            if let Ok(t) = fs::read_to_string(entry.path().join("type")) {
+                if t.trim().eq_ignore_ascii_case("Battery") {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn query_disk_space(target_path: Option<&Path>) -> anyhow::Result<(u64, u64)> {
+        let path = find_existing_path(target_path);
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+        if rc != 0 {
+            anyhow::bail!("statvfs failed for {}", path.display());
+        }
+        let frsize = vfs.f_frsize as u64;
+        let total = (vfs.f_blocks as u64).saturating_mul(frsize);
+        let free = (vfs.f_bavail as u64).saturating_mul(frsize);
+        Ok((free, total))
+    }
+
+    pub fn detect_backends(gpus: &[GPUInfo]) -> (bool, Option<String>, bool, bool) {
+        let has_nvidia = gpus.iter().any(|g| g.vendor_id == VENDOR_NVIDIA && !g.is_software);
+        let has_cuda_lib = lib_exists_any(&[
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+            "/usr/lib64/libcuda.so.1",
+            "/usr/lib/libcuda.so.1",
+            "/usr/local/cuda/lib64/libcuda.so.1",
+        ]);
+        let has_cuda13 = lib_exists_any(&[
+            "/usr/local/cuda/lib64/libcudart.so.13",
+            "/usr/lib/x86_64-linux-gnu/libcudart.so.13",
+            "/usr/lib64/libcudart.so.13",
+        ]);
+        let (cuda_available, cuda_version) = if has_nvidia && has_cuda_lib {
+            (
+                true,
+                Some(if has_cuda13 { "cuda13" } else { "cuda12" }.to_string()),
+            )
+        } else {
+            (false, None)
+        };
+        let vulkan_available = lib_exists_any(&[
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        ]);
+        let avx2_available = fs::read_to_string("/proc/cpuinfo")
+            .map(|s| parse_cpuinfo_has_avx2(&s))
+            .unwrap_or(false);
+        (cuda_available, cuda_version, vulkan_available, avx2_available)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
 
