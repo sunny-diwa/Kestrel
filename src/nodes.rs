@@ -11,6 +11,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+use crate::command_gate::{
+    verify_and_explain_command, CommandApprovalGate, CommandApprovalLogEntry,
+};
 use crate::credentials::get_api_key;
 use crate::db::get_program_data_dir;
 use crate::guardrails::check_script_guardrails;
@@ -117,6 +120,7 @@ pub struct RuntimeDependencies {
     pub allow_proceed_without_rollback_in_mock: bool,
     pub inject_exits: HashMap<usize, i32>,
     pub hardware_detector: HardwareDetectorFn,
+    pub approval_gate: Option<Arc<CommandApprovalGate>>,
 }
 
 impl Default for RuntimeDependencies {
@@ -135,7 +139,95 @@ impl Default for RuntimeDependencies {
             allow_proceed_without_rollback_in_mock: false,
             inject_exits: HashMap::new(),
             hardware_detector: Arc::new(|| detect_hardware(None)),
+            approval_gate: None,
         }
+    }
+}
+
+fn gate_now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Run static guardrails, static read/write analysis, independent 2nd-pass LLM verification,
+/// and per-command user approval according to the active `ApprovalMode`.
+async fn authorize_command_execution(
+    thread_id: &str,
+    node: &str,
+    script: &str,
+    deps: &RuntimeDependencies,
+) -> Result<(), String> {
+    let Some(gate) = &deps.approval_gate else {
+        let g = check_script_guardrails(Some(script));
+        if !g.allowed {
+            return Err(g.violations.join("; "));
+        }
+        return Ok(());
+    };
+
+    let mode = gate.mode().await;
+    let assessment = verify_and_explain_command(
+        script,
+        node,
+        mode,
+        deps.llm.as_deref(),
+        deps.mock_mode,
+    )
+    .await;
+
+    if assessment.blocked {
+        let reason = assessment
+            .block_reason
+            .clone()
+            .unwrap_or_else(|| "Blocked by static safety guardrails.".to_string());
+        gate.record_audit(CommandApprovalLogEntry {
+            approval_id: format!("blocked-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: thread_id.to_string(),
+            node: assessment.node,
+            command: assessment.command,
+            command_kind: assessment.command_kind.as_str().to_string(),
+            second_pass_verdict: assessment.second_pass_verdict.as_str().to_string(),
+            risk_level: assessment.risk_level,
+            explanation: assessment.explanation,
+            approved: false,
+            auto_allowed: false,
+            reason: reason.clone(),
+            timestamp_unix_ms: gate_now_unix_ms(),
+        })
+        .await;
+        return Err(reason);
+    }
+
+    if !assessment.requires_approval {
+        gate.record_audit(CommandApprovalLogEntry {
+            approval_id: format!("auto-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            thread_id: thread_id.to_string(),
+            node: assessment.node,
+            command: assessment.command,
+            command_kind: assessment.command_kind.as_str().to_string(),
+            second_pass_verdict: assessment.second_pass_verdict.as_str().to_string(),
+            risk_level: assessment.risk_level,
+            explanation: assessment.explanation,
+            approved: true,
+            auto_allowed: true,
+            reason: "Auto-allowed double-verified read-only command.".to_string(),
+            timestamp_unix_ms: gate_now_unix_ms(),
+        })
+        .await;
+        return Ok(());
+    }
+
+    let decision = gate.request_approval(thread_id, assessment).await;
+    if decision.approved {
+        Ok(())
+    } else {
+        Err(if decision.reason.trim().is_empty() {
+            "Command execution denied by user.".to_string()
+        } else {
+            format!("Command execution denied by user: {}", decision.reason.trim())
+        })
     }
 }
 
@@ -575,9 +667,11 @@ pub async fn node_initiator(state: &mut TroubleshooterState, deps: &RuntimeDepen
         };
         match invoke_structured_json::<InitiatorPlan>(
             llm.as_ref(),
-            "You are a Windows troubleshooting planner. Output concise evidence collection tasks.",
+            "You are a conservative Windows troubleshooting planner. Prioritize thorough \
+             read-only investigation BEFORE proposing any fix. Output up to 3 independent, \
+             strictly read-only diagnostic tasks covering services, event logs, and configuration.",
             &format!(
-                "Problem: {problem}\nKnown system facts: {:?}\n{web_note}\nGenerate up to 3 read-only diagnostic tasks.",
+                "Problem: {problem}\nKnown system facts: {:?}\n{web_note}\nGenerate up to 3 strictly read-only diagnostic tasks.",
                 state.user_facts
             ),
             r#"{"exact_problem": "string", "evidence_required": ["string"], "search_queries": ["string"]}"#,
@@ -644,7 +738,11 @@ pub async fn node_initiator(state: &mut TroubleshooterState, deps: &RuntimeDepen
 }
 
 /// Run the full read-only `Evidence_SubGraph` for a single evidence unit.
-pub async fn run_evidence_subgraph(mut ev: Evidence, deps: &RuntimeDependencies) -> Evidence {
+pub async fn run_evidence_subgraph(
+    mut ev: Evidence,
+    deps: &RuntimeDependencies,
+    thread_id: &str,
+) -> Evidence {
     // 1. generate_evidence_code
     ev.code = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         llm.complete_text(
@@ -698,27 +796,35 @@ pub async fn run_evidence_subgraph(mut ev: Evidence, deps: &RuntimeDependencies)
             exec_code = format!("$ErrorActionPreference = 'Stop'\n{exec_code}");
         }
         let exec = get_executor(deps, false);
-        let _permit = deps.evidence_semaphore.acquire().await.ok();
-        if let Ok(res) = run_phase_with_watchdog(
-            build_powershell_command(&exec_code),
-            1,
-            1,
-            deps.phase_timeout.min(120.0),
-            Some(&exec_code),
-            None,
-            false,
-            exec.as_ref(),
-        )
-        .await
-        {
-            let combined = if res.exit_code == 0 {
-                res.stdout
-            } else if !res.stderr.is_empty() {
-                res.stderr
-            } else {
-                res.stdout
-            };
-            ev.stdout_or_stderr = combined.trim().to_string();
+        match authorize_command_execution(thread_id, "run_evidence_code", &exec_code, deps).await {
+            Err(reason) => {
+                ev.security_issues = Some(reason.clone());
+                ev.stdout_or_stderr = reason;
+            }
+            Ok(()) => {
+                let _permit = deps.evidence_semaphore.acquire().await.ok();
+                if let Ok(res) = run_phase_with_watchdog(
+                    build_powershell_command(&exec_code),
+                    1,
+                    1,
+                    deps.phase_timeout.min(120.0),
+                    Some(&exec_code),
+                    None,
+                    false,
+                    exec.as_ref(),
+                )
+                .await
+                {
+                    let combined = if res.exit_code == 0 {
+                        res.stdout
+                    } else if !res.stderr.is_empty() {
+                        res.stderr
+                    } else {
+                        res.stdout
+                    };
+                    ev.stdout_or_stderr = combined.trim().to_string();
+                }
+            }
         }
     }
 
@@ -862,7 +968,9 @@ pub async fn node_hypothesis_generation(
         };
         if let Ok(decision) = invoke_structured_json::<HypothesisDecision>(
             llm.as_ref(),
-            "You are a Windows troubleshooting diagnostician forming root-cause hypotheses.",
+            "You are a conservative Windows troubleshooting diagnostician. NEVER guess or jump \
+             to remediation on thin or ambiguous evidence. If any uncertainty remains and you have \
+             tries left, set needs_more_info=true and request targeted read-only follow-up checks.",
             &format!(
                 "Problem: {:?}\nEvidence: {:?}\nWeb results: {:?}\nUser suggested hypotheses: {:?}\nUser steering notes: {:?}\nKnown facts: {:?}\n{web_note}",
                 state.exact_problem,
@@ -959,9 +1067,10 @@ pub async fn node_solution_generation(
 
     let solution_text = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         llm.complete_text(
-            "Propose a concrete, minimal Windows remediation action for the diagnosed hypothesis. \
-             CRITICAL REQUIREMENT: Every solution MUST be fully executable via Windows PowerShell \
-             on the local machine. NEVER propose manual GUI steps.",
+            "Propose the most conservative, minimal, fully reversible Windows remediation action \
+             for the evidence-backed hypothesis. Prefer targeted narrow fixes over broad resets or \
+             destructive changes. CRITICAL REQUIREMENT: Every solution MUST be fully executable via \
+             Windows PowerShell on the local machine. NEVER propose manual GUI steps.",
             &format!(
                 "Problem: {:?}\nHypothesis: {:?}\nUser suggested solutions: {:?}\nUser steering notes: {:?}\nPrior solutions: {:?}\nPrior feedback: {:?}\nSecurity feedback: {}\nKnown facts: {:?}",
                 state.exact_problem,
@@ -1017,8 +1126,9 @@ pub async fn node_script_generation(
     let (ps_code, phases) = if let (Some(llm), false) = (&deps.llm, deps.mock_mode) {
         match invoke_structured_json::<ScriptGenerationOutput>(
             llm.as_ref(),
-            "Generate safe, idempotent Windows PowerShell remediation code split into multi-line \
-             Invoke-Phase1, Invoke-Phase2, etc. Use -ErrorAction Stop inside try { ... } catch { exit 99 }. \
+            "Generate conservative, safe, narrow-scope, idempotent Windows PowerShell remediation \
+             code split into multi-line Invoke-Phase1, Invoke-Phase2, etc. Avoid unrequested deletions \
+             or broad system resets. Use -ErrorAction Stop inside try { ... } catch { exit 99 }. \
              Use exit 1-98 only for pre-mutation checks and exit 100 when a controlled reboot is required.",
             &format!(
                 "Solution: {:?}\nUser steering notes: {:?}\nKnown facts: {:?}\nSecurity feedback: {}\nPrevious execution output: {:?}",
@@ -1336,6 +1446,30 @@ pub async fn node_rollback_info_runner(
         );
     }
 
+    if let Err(reason) = authorize_command_execution(
+        &state.thread_id,
+        "rollback_info_runner",
+        &exec_capture,
+        deps,
+    )
+    .await
+    {
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("captured".to_string(), Value::Bool(false));
+            obj.insert("error".to_string(), Value::String(reason));
+        }
+        state.rollback_feasible = false;
+        state.pre_repair_snapshot = Some(snap.clone());
+        state.ready_to_pause = true;
+        state.paused_node = Some("rollback_info_runner".to_string());
+        return json!({
+            "rollback_feasible": false,
+            "pre_repair_snapshot": snap,
+            "ready_to_pause": true,
+            "paused_node": "rollback_info_runner"
+        });
+    }
+
     let result = run_phase_with_watchdog(
         build_powershell_command(&exec_capture),
         1,
@@ -1636,6 +1770,30 @@ pub async fn node_script_runner(
                 phase_script = format!("$ErrorActionPreference = 'Stop'\n{phase_script}");
             }
         }
+        if let Err(reason) = authorize_command_execution(
+            &state.thread_id,
+            "script_runner",
+            &phase_script,
+            deps,
+        )
+        .await
+        {
+            all_stderr.push(reason.clone());
+            last_result = Some(PhaseResult {
+                exit_code: 99,
+                stdout: all_stdout.join("\n"),
+                stderr: reason.clone(),
+                classification: "fatal".to_string(),
+                fatal: true,
+                retryable: false,
+                reboot_requested: false,
+                timed_out: false,
+                reason,
+                phase_index: idx,
+                duration_seconds: 0.0,
+            });
+            break;
+        }
         let res = run_phase_with_lock_retry(
             build_powershell_command(&phase_script),
             idx,
@@ -1824,6 +1982,25 @@ pub async fn node_auto_rollback(
 
     let session_dir = get_session_dir(&state.thread_id, deps.session_base_dir.as_deref());
     let exec = get_executor(deps, false);
+    if let Err(reason) =
+        authorize_command_execution(&state.thread_id, "auto_rollback", &rb_code, deps).await
+    {
+        state.rollback_exec_retries += 1;
+        let out = json!({
+            "exit_code": 99,
+            "succeeded": false,
+            "stderr": reason
+        });
+        state.rollback_output = Some(out.clone());
+        state.ready_to_pause = true;
+        state.paused_node = Some("auto_rollback".to_string());
+        return json!({
+            "rollback_exec_retries": state.rollback_exec_retries,
+            "rollback_output": out,
+            "ready_to_pause": true,
+            "paused_node": "auto_rollback"
+        });
+    }
     let res = run_phase_with_watchdog(
         build_powershell_command(&rb_code),
         1,
@@ -2048,6 +2225,15 @@ pub async fn node_verification_runner(
 
     let session_dir = get_session_dir(&state.thread_id, deps.session_base_dir.as_deref());
     let exec = get_executor(deps, false);
+    if let Err(reason) =
+        authorize_command_execution(&state.thread_id, "verification_runner", verif_code, deps).await
+    {
+        let out = json!({"exit_code": 1, "stderr": reason, "fatal": false});
+        state.verification_output = Some(out.clone());
+        state.ready_to_pause = false;
+        state.paused_node = None;
+        return json!({"verification_output": out, "ready_to_pause": false, "paused_node": Value::Null});
+    }
     let out = match run_phase_with_watchdog(
         build_powershell_command(verif_code),
         1,

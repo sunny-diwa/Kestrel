@@ -373,8 +373,10 @@ impl GraphRunner {
         }
 
         // Execute bounded Evidence_SubGraph workers and web_search calls concurrently
+        let tid_for_ev = state.thread_id.clone();
         let ev_futures = batch.into_iter().enumerate().map(|(offset, task)| {
             let deps_c = deps.clone();
+            let tid_c = tid_for_ev.clone();
             let cid = format!("ev-{}", base_idx + offset);
             async move {
                 let ev = Evidence {
@@ -382,7 +384,7 @@ impl GraphRunner {
                     task,
                     ..Default::default()
                 };
-                run_evidence_subgraph(ev, &deps_c).await
+                run_evidence_subgraph(ev, &deps_c, &tid_c).await
             }
         });
 
