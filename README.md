@@ -8,17 +8,17 @@ Originally inspired by the Python LangGraph diagnostic engine (`FixAI`), Kestrel
 
 ## Highlights
 
-- **4-Gate Command Security Pipeline (`src/command_gate.rs`, `src/guardrails.rs`):**
+- **4-Gate Command Security Pipeline (`src/security/command_gate.rs`, `src/security/guardrails.rs`):**
   1. Hard static banned-pattern `RegexSet` scan with inline PowerShell backtick de-obfuscation.
   2. Static read / write / external-exposure classifier (LLMs can never downgrade a static flag).
   3. Independent 2nd-pass LLM verifier & plain-English explainer (strictly zero `user_steering_notes` or memory leakage, fail-closed on errors/missing LLM/empty explanation). External port-opening or defense-weakening commands require last-resort justification plus paired `reclose_commands` tracked in SQLite `open_exposures`.
   4. User-selectable approval policy (`read_auto_write_approval` default or `ask_every_command`) with 300s timeout.
 - **Coding-Agent Runtime Primitives:**
-  - **Context Compactor (`src/context_compactor.rs`):** incremental SQLite-backed rolling chat checkpoint (`conversation_compactions`) with `compacted_through_turn` watermark, LLM compacting agent + deterministic extractive fallback, UTF-8-safe head/tail observation pruning, and secret redaction.
-  - **Evaluators (`src/evaluators.rs`):** 6 deterministic evaluators (`security_isolation`, `loop_detection`, `efficiency`, `safety_discipline`, `resolution`, `grounding`), optional LLM-as-Judge rubric scorer, and offline golden-dataset runner (`--eval-file config/evals.golden.json`).
-  - **Cross-Session Episodic Memory (`src/agent_memory.rs`):** SQLite `agent_memory` (`known_fix`, `failed_attempt`, `env_fact`, `user_preference`) with lexical recall and secret redaction, strictly isolated from security auditors.
+  - **Context Compactor (`src/agent/context_compactor.rs`):** incremental SQLite-backed rolling chat checkpoint (`conversation_compactions`) with `compacted_through_turn` watermark, LLM compacting agent + deterministic extractive fallback, UTF-8-safe head/tail observation pruning, and secret redaction.
+  - **Evaluators (`src/agent/evaluators.rs`):** 6 deterministic evaluators (`security_isolation`, `loop_detection`, `efficiency`, `safety_discipline`, `resolution`, `grounding`), optional LLM-as-Judge rubric scorer, and offline golden-dataset runner (`--eval-file config/evals.golden.json`).
+  - **Cross-Session Episodic Memory (`src/agent/agent_memory.rs`):** SQLite `agent_memory` (`known_fix`, `failed_attempt`, `env_fact`, `user_preference`) with lexical recall and secret redaction, strictly isolated from security auditors.
   - **Guards:** `LoopGuard` (repeated state & 2/3-step cycle detection), live `tokio::task_local!` `RunBudget` (LLM calls, estimated tokens, wall-clock), `<untrusted_tool_output>` indirect prompt-injection delimiters, and zero-execution `--dry-run` plan-only mode.
-- **Native Rust LangSmith Tracing (`src/langsmith.rs`):** opt-in (`--dev` or `LANGSMITH_TRACING=true` + key) `POST /runs/batch` + `POST /feedback` client with `tokio::task_local!` trace nesting, dot-free microsecond `dotted_order`, recursive secret redaction, and HTTPS/SSRF validation.
+- **Native Rust LangSmith Tracing (`src/observability/langsmith.rs`):** opt-in (`--dev` or `LANGSMITH_TRACING=true` + key) `POST /runs/batch` + `POST /feedback` client with `tokio::task_local!` trace nesting, dot-free microsecond `dotted_order`, recursive secret redaction, and HTTPS/SSRF validation.
 - **Live Streaming:** zero-extra-dep SSE delta streaming (`ChatClient::complete_text_stream` / `parse_sse_delta_line`) and typed `llm_token` / `command_output_chunk` IPC events.
 - **Cross-Platform Telemetry, Alarms & Health Checks (`src/stats/`):**
   - Native **Windows** (`windows.rs`: Win32/IP Helper/DXGI), **Linux** (`linux.rs`: `/proc`, `/sys`, `statvfs`), and **macOS** (`macos.rs`: `sysctl`, `vm_stat`, `df -kP`, `netstat -ibn`, `pmset -g batt`, `ps`) collectors.
@@ -26,6 +26,25 @@ Originally inspired by the Python LangGraph diagnostic engine (`FixAI`), Kestrel
   - Scheduled golden-eval **health drift alerts** (`src/stats/health_check.rs`: `--health-check-once`, `--health-watch <SECS>`).
   - Compact `--status-line` bar output for Waybar / Polybar / SketchyBar / tray tooltips.
 - **Lightweight Web Dashboard (`web/`):** React 19 + Vite (`~88 kB` JS + `2.5 kB` CSS gzipped) with **System Stats**, **Alarms & Rules**, **Diagnostics** (approval cards & open-exposures re-close panel), **Agent Insights** (compaction checkpoint, evaluator score trend sparkline, LLM judge, human feedback, LangSmith trace link/copy, episodic memory browser), **Sessions**, and **Settings** (including Demo Mode).
+
+## Project Layout
+
+```text
+src/
+├── main.rs            # CLI entry point (sync env init → Tokio runtime)
+├── lib.rs             # Domain modules + backwards-compatible flat re-exports
+├── core/              # credentials, db (SQLite WAL), hardware, protocol, state
+├── security/          # command_gate, guardrails, runner (sandboxed phases + streaming)
+├── agent/             # graph, nodes, conversation_handler, context_compactor, agent_memory, evaluators
+├── llm/               # llm_factory (SSE streaming), external_llm_manager, llama_manager, models_dev_manager, offline_manifest_verifier
+├── observability/     # langsmith (native tracing + feedback + redaction)
+├── server/            # Authenticated WebSocket IPC server
+│   ├── mod.rs         # Lifecycle, .ipc_secret, bounded client broadcast
+│   ├── connection.rs  # Origin/Host/auth handshake & WS loop
+│   ├── runtime.rs     # GraphRunner callbacks, live token/output streaming, LLM config
+│   └── handlers/      # mod.rs router + agent.rs, settings.rs, stats.rs, offline.rs
+└── stats/             # Windows/Linux/macOS collectors, alarms, analytics, export, notifications, health_check
+```
 
 ## CLI Quick Reference
 

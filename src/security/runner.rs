@@ -646,6 +646,29 @@ fn safe_duration_from_secs(secs: f64, fallback_secs: f64, min_secs: f64) -> Dura
     Duration::from_secs_f64(v.clamp(min_secs, MAX_SECS))
 }
 
+/// Optional callback receiving redacted stdout/stderr chunks during command execution.
+pub type OutputChunkCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+tokio::task_local! {
+    static CURRENT_OUTPUT_CHUNK_CB: OutputChunkCallback;
+}
+
+/// Run an async block with live redacted stdout/stderr chunk streaming enabled.
+pub async fn with_output_chunk_callback<F, T>(cb: OutputChunkCallback, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CURRENT_OUTPUT_CHUNK_CB.scope(cb, fut).await
+}
+
+fn emit_global_output_chunk(raw: &str) {
+    let clean = redact_secrets(raw, &[]);
+    if clean.is_empty() {
+        return;
+    }
+    let _ = CURRENT_OUTPUT_CHUNK_CB.try_with(|cb| cb(clean));
+}
+
 async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
     mut reader: Option<R>,
     max_bytes: usize,
@@ -661,6 +684,9 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
         match r.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
+                if let Ok(preview) = std::str::from_utf8(&buf[..n.min(240)]) {
+                    emit_global_output_chunk(preview);
+                }
                 let remaining = max_bytes.saturating_sub(out.len());
                 if remaining > 0 {
                     out.extend_from_slice(&buf[..n.min(remaining)]);

@@ -737,14 +737,41 @@ impl HttpChatClient {
                     .await
             }
             ProviderKind::OpenAICompatible { base_url } => {
-                self.call_openai_compatible(
-                    base_url,
-                    system_prompt,
-                    user_prompt,
-                    max_tokens,
-                    json_mode,
-                )
-                .await
+                if !json_mode {
+                    if let Some(cb) = current_token_stream_callback() {
+                        match self
+                            .call_openai_compatible_stream(
+                                base_url,
+                                system_prompt,
+                                user_prompt,
+                                max_tokens,
+                                &cb,
+                            )
+                            .await
+                        {
+                            Ok(text) => Ok((text, None)),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        self.call_openai_compatible(
+                            base_url,
+                            system_prompt,
+                            user_prompt,
+                            max_tokens,
+                            json_mode,
+                        )
+                        .await
+                    }
+                } else {
+                    self.call_openai_compatible(
+                        base_url,
+                        system_prompt,
+                        user_prompt,
+                        max_tokens,
+                        json_mode,
+                    )
+                    .await
+                }
             }
         };
 
@@ -961,6 +988,22 @@ fn shared_tavily_client() -> Result<&'static reqwest::Client> {
         .build()?;
     let _ = CLIENT.set(built);
     Ok(CLIENT.get().expect("initialized shared tavily client"))
+}
+
+tokio::task_local! {
+    static CURRENT_TOKEN_STREAM_CB: TokenStreamCallback;
+}
+
+/// Run an async block with live LLM token streaming enabled for OpenAI-compatible text calls.
+pub async fn with_token_stream_callback<F, T>(cb: TokenStreamCallback, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CURRENT_TOKEN_STREAM_CB.scope(cb, fut).await
+}
+
+fn current_token_stream_callback() -> Option<TokenStreamCallback> {
+    CURRENT_TOKEN_STREAM_CB.try_with(Arc::clone).ok()
 }
 
 /// Validate a Tavily API key with a minimal live search request.

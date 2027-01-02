@@ -28,10 +28,10 @@ use crate::llm_factory::{invoke_structured_json, ChatClient};
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
 
 /// Bundled fallback Windows rules file compiled into the binary.
-pub const BUNDLED_COMMAND_RULES: &str = include_str!("../config/command_rules.md");
+pub const BUNDLED_COMMAND_RULES: &str = include_str!("../../config/command_rules.md");
 
 /// Bundled fallback Linux bash rules file compiled into the binary.
-pub const BUNDLED_LINUX_COMMAND_RULES: &str = include_str!("../config/command_rules.linux.md");
+pub const BUNDLED_LINUX_COMMAND_RULES: &str = include_str!("../../config/command_rules.linux.md");
 
 /// Return the compiled-in Windows PowerShell RULE file (immune to CWD tampering and zero disk I/O).
 pub fn load_command_rules() -> String {
