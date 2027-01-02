@@ -94,6 +94,10 @@ struct Cli {
     /// Run a 1-token smoke test against Groq Cloud using GROQ_API_KEY and GROQ_MODEL.
     #[arg(long = "groq-test")]
     groq_test: bool,
+
+    /// Emit and flush a synthetic test trace to verify LangSmith connectivity.
+    #[arg(long = "langsmith-test")]
+    langsmith_test: bool,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -261,6 +265,33 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.langsmith_test {
+        let cfg = match fixai::langsmith::langsmith_config_from_env(true) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let err = serde_json::json!({
+                    "ok": false,
+                    "error": "No LangSmith API key found in OS Credential Manager (langsmith) or LANGSMITH_API_KEY."
+                });
+                println!("{}", serde_json::to_string_pretty(&err)?);
+                std::process::exit(1);
+            }
+            Err(e) => {
+                let err = serde_json::json!({"ok": false, "error": e.to_string()});
+                println!("{}", serde_json::to_string_pretty(&err)?);
+                std::process::exit(1);
+            }
+        };
+        let tracer = Arc::new(fixai::langsmith::LangSmithTracer::new(cfg)?);
+        let res = tracer.test_connectivity().await;
+        tracer.shutdown().await;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        if !res.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if let Some(ref storage) = cli.storage_dir {
         std::env::set_var("FIXAI_STORAGE_DIR", storage);
     }
@@ -273,6 +304,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
         .init();
+
+    fixai::langsmith::init_langsmith_from_env(is_dev);
 
     let db_path = cli.db_path.unwrap_or_else(|| {
         if cli.mock_issue.is_some() {
@@ -291,6 +324,7 @@ async fn main() -> Result<()> {
             cli.resume_session.as_deref(),
         )
         .await?;
+        fixai::langsmith::shutdown_global_tracer().await;
         std::process::exit(code);
     }
 
@@ -379,7 +413,7 @@ async fn main() -> Result<()> {
 
     if cli.server || cli.port > 0 {
         #[cfg(windows)]
-        let _job = {
+        let mut job = {
             let mut job = WindowsJobObject::new();
             job.assign_pid(std::process::id());
             job
@@ -419,6 +453,8 @@ async fn main() -> Result<()> {
 
         server.stop().await;
         accept_handle.abort();
+        fixai::langsmith::shutdown_global_tracer().await;
+        #[cfg(windows)]
         job.close();
         return Ok(());
     }

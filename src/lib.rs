@@ -12,6 +12,7 @@ pub mod external_llm_manager;
 pub mod graph;
 pub mod guardrails;
 pub mod hardware;
+pub mod langsmith;
 pub mod llama_manager;
 pub mod llm_factory;
 pub mod models_dev_manager;

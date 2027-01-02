@@ -68,6 +68,7 @@ pub fn env_api_key_for_provider(provider_id: &str) -> Option<String> {
         "deepseek" => &["DEEPSEEK_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "tavily" => &["TAVILY_API_KEY"],
+        "langsmith" => &["LANGSMITH_API_KEY", "LANGCHAIN_API_KEY"],
         _ => &[],
     };
     for name in vars {
@@ -386,7 +387,7 @@ impl HttpChatClient {
         user_prompt: &str,
         max_tokens: Option<u32>,
         json_mode: bool,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<Value>)> {
         let mut messages = Vec::new();
         if !system_prompt.is_empty() {
             messages.push(json!({"role": "system", "content": system_prompt}));
@@ -424,7 +425,23 @@ impl HttpChatClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        Ok(text)
+        let usage = data.get("usage").map(|u| {
+            let input_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let output_tokens = u
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let total_tokens = u
+                .get("total_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(input_tokens + output_tokens);
+            json!({
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            })
+        });
+        Ok((text, usage))
     }
 
     async fn call_google(
@@ -433,7 +450,7 @@ impl HttpChatClient {
         user_prompt: &str,
         max_tokens: Option<u32>,
         json_mode: bool,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<Value>)> {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             self.model_name
@@ -477,7 +494,26 @@ impl HttpChatClient {
                     .join("")
             })
             .unwrap_or_default();
-        Ok(text)
+        let usage = data.get("usageMetadata").map(|u| {
+            let input_tokens = u
+                .get("promptTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let output_tokens = u
+                .get("candidatesTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let total_tokens = u
+                .get("totalTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(input_tokens + output_tokens);
+            json!({
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            })
+        });
+        Ok((text, usage))
     }
 
     async fn call_anthropic(
@@ -485,7 +521,7 @@ impl HttpChatClient {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: Option<u32>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<Value>)> {
         let tokens = if self.thinking_enabled {
             8192
         } else {
@@ -529,7 +565,87 @@ impl HttpChatClient {
                     .join("")
             })
             .unwrap_or_default();
-        Ok(text)
+        let usage = data.get("usage").map(|u| {
+            let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            json!({
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            })
+        });
+        Ok((text, usage))
+    }
+
+    async fn invoke_traced(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: Option<u32>,
+        json_mode: bool,
+    ) -> Result<String> {
+        let provider_label = match &self.kind {
+            ProviderKind::Google => "google",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenAICompatible { .. } if self.builtin_offline => "builtin_offline",
+            ProviderKind::OpenAICompatible { .. } => "openai_compatible",
+        };
+        let run_handle = crate::langsmith::start_global_run(
+            &format!("llm.{provider_label}"),
+            crate::langsmith::RunType::Llm,
+            json!({
+                "system": system_prompt,
+                "user": user_prompt,
+                "max_tokens": max_tokens,
+                "json_mode": json_mode,
+            }),
+            None,
+            vec!["kestrel".to_string(), "llm".to_string(), provider_label.to_string()],
+            json!({
+                "ls_provider": provider_label,
+                "ls_model_name": self.model_name,
+                "ls_temperature": self.temperature,
+                "thinking_enabled": self.thinking_enabled,
+                "builtin_offline": self.builtin_offline,
+            }),
+        );
+
+        let result = match &self.kind {
+            ProviderKind::Google => {
+                self.call_google(system_prompt, user_prompt, max_tokens, json_mode)
+                    .await
+            }
+            ProviderKind::Anthropic => {
+                self.call_anthropic(system_prompt, user_prompt, max_tokens)
+                    .await
+            }
+            ProviderKind::OpenAICompatible { base_url } => {
+                self.call_openai_compatible(
+                    base_url,
+                    system_prompt,
+                    user_prompt,
+                    max_tokens,
+                    json_mode,
+                )
+                .await
+            }
+        };
+
+        match result {
+            Ok((text, usage)) => {
+                if let Some(run) = run_handle {
+                    let extra = usage.map(|u| json!({"usage_metadata": u}));
+                    run.finish_ok(json!({"content": text}), extra);
+                }
+                Ok(text)
+            }
+            Err(e) => {
+                if let Some(run) = run_handle {
+                    run.finish_err(&sanitize_error_message(&e.to_string(), &self.api_key), None);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -541,20 +657,8 @@ impl ChatClient for HttpChatClient {
         user_prompt: &str,
         max_tokens: Option<u32>,
     ) -> Result<String> {
-        match &self.kind {
-            ProviderKind::Google => {
-                self.call_google(system_prompt, user_prompt, max_tokens, false)
-                    .await
-            }
-            ProviderKind::Anthropic => {
-                self.call_anthropic(system_prompt, user_prompt, max_tokens)
-                    .await
-            }
-            ProviderKind::OpenAICompatible { base_url } => {
-                self.call_openai_compatible(base_url, system_prompt, user_prompt, max_tokens, false)
-                    .await
-            }
-        }
+        self.invoke_traced(system_prompt, user_prompt, max_tokens, false)
+            .await
     }
 
     async fn complete_json(
@@ -566,14 +670,7 @@ impl ChatClient for HttpChatClient {
         let sys = format!(
             "{system_prompt}\n\nRespond strictly with a single valid JSON object matching this schema (no markdown fences, no prose):\n{schema_hint}"
         );
-        match &self.kind {
-            ProviderKind::Google => self.call_google(&sys, user_prompt, None, true).await,
-            ProviderKind::Anthropic => self.call_anthropic(&sys, user_prompt, None).await,
-            ProviderKind::OpenAICompatible { base_url } => {
-                self.call_openai_compatible(base_url, &sys, user_prompt, None, true)
-                    .await
-            }
-        }
+        self.invoke_traced(&sys, user_prompt, None, true).await
     }
 
     fn is_builtin_offline(&self) -> bool {
@@ -721,10 +818,27 @@ pub async fn arun_tavily_smoke_test(tavily_key: &str, timeout_secs: u64) -> Smok
 
 /// Run a live Tavily search query and return JSON text.
 pub async fn tavily_search(query: &str, api_key: &str, max_results: u32) -> Result<String> {
-    let client = reqwest::Client::builder()
+    let run_handle = crate::langsmith::start_global_run(
+        "tavily_search",
+        crate::langsmith::RunType::Tool,
+        json!({"query": query, "max_results": max_results}),
+        None,
+        vec!["kestrel".to_string(), "search".to_string()],
+        json!({"provider": "tavily"}),
+    );
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .build()?;
-    let resp = client
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(run) = run_handle {
+                run.finish_err(&sanitize_error_message(&e.to_string(), api_key), None);
+            }
+            return Err(e.into());
+        }
+    };
+    let resp = match client
         .post("https://api.tavily.com/search")
         .json(&json!({
             "api_key": api_key,
@@ -733,8 +847,38 @@ pub async fn tavily_search(query: &str, api_key: &str, max_results: u32) -> Resu
             "search_depth": "basic"
         }))
         .send()
-        .await?
-        .error_for_status()?;
-    let text = resp.text().await?;
-    Ok(text)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(run) = run_handle {
+                run.finish_err(&sanitize_error_message(&e.to_string(), api_key), None);
+            }
+            return Err(e.into());
+        }
+    };
+    let resp = match resp.error_for_status() {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(run) = run_handle {
+                run.finish_err(&sanitize_error_message(&e.to_string(), api_key), None);
+            }
+            return Err(e.into());
+        }
+    };
+    match resp.text().await {
+        Ok(text) => {
+            if let Some(run) = run_handle {
+                let preview: String = text.chars().take(4000).collect();
+                run.finish_ok(json!({"result": preview}), None);
+            }
+            Ok(text)
+        }
+        Err(e) => {
+            if let Some(run) = run_handle {
+                run.finish_err(&sanitize_error_message(&e.to_string(), api_key), None);
+            }
+            Err(e.into())
+        }
+    }
 }

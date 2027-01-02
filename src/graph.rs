@@ -17,8 +17,8 @@ use crate::nodes::{
     node_auto_rollback, node_code_output, node_hypothesis_generation, node_initiator, node_intake,
     node_rollback_code_generation, node_rollback_failed_report, node_rollback_infeasible_approval,
     node_rollback_info_collector, node_rollback_info_runner, node_rollback_info_security_auditor,
-    node_rollback_security_auditor, node_script_completion, node_script_runner,
-    node_security_auditor, node_solution_generation, node_verification_code_gen,
+    node_rollback_security_auditor, node_script_completion, node_script_generation,
+    node_script_runner, node_security_auditor, node_solution_generation, node_verification_code_gen,
     node_verification_human_approval, node_verification_output, node_verification_runner,
     node_verification_security_auditor, pending_evidence_tasks, run_evidence_subgraph,
     run_web_search, RuntimeDependencies, BASE_MAX_HYPOTHESIS_TRIES, MAX_EVIDENCE_CONCURRENCY,
@@ -389,24 +389,73 @@ impl GraphRunner {
         }
 
         // Execute bounded Evidence_SubGraph workers and web_search calls concurrently
+        let parent_run_ctx = crate::langsmith::current_run_context();
         let tid_for_ev = state.thread_id.clone();
         let ev_futures = batch.into_iter().enumerate().map(|(offset, task)| {
             let deps_c = deps.clone();
             let tid_c = tid_for_ev.clone();
             let cid = format!("ev-{}", base_idx + offset);
+            let pctx = parent_run_ctx.clone();
             async move {
+                let ev_run = crate::langsmith::start_global_run(
+                    "Evidence_SubGraph",
+                    crate::langsmith::RunType::Chain,
+                    json!({"parallel_chain_id": cid, "task": task}),
+                    pctx.as_ref(),
+                    vec!["kestrel".to_string(), "evidence".to_string()],
+                    json!({"thread_id": tid_c, "parallel_chain_id": cid}),
+                );
                 let ev = Evidence {
                     parallel_chain_id: cid,
                     task,
                     ..Default::default()
                 };
-                run_evidence_subgraph(ev, &deps_c, &tid_c).await
+                let result = if let Some(ref rh) = ev_run {
+                    crate::langsmith::with_run_context(
+                        rh.context(),
+                        run_evidence_subgraph(ev, &deps_c, &tid_c),
+                    )
+                    .await
+                } else {
+                    run_evidence_subgraph(ev, &deps_c, &tid_c).await
+                };
+                if let Some(rh) = ev_run {
+                    rh.finish_ok(
+                        json!({"code_summary": result.code_summary, "output_preview": result.stdout_or_stderr.chars().take(1000).collect::<String>()}),
+                        None,
+                    );
+                }
+                result
             }
         });
 
         let ws_futures = queries.into_iter().map(|(idx, query)| {
             let deps_c = deps.clone();
-            async move { run_web_search(format!("ws-{idx}"), query, true, &deps_c).await }
+            let pctx = parent_run_ctx.clone();
+            async move {
+                let ws_run = crate::langsmith::start_global_run(
+                    "web_search",
+                    crate::langsmith::RunType::Tool,
+                    json!({"search_id": format!("ws-{idx}"), "query": query}),
+                    pctx.as_ref(),
+                    vec!["kestrel".to_string(), "search".to_string()],
+                    json!({"search_index": idx}),
+                );
+                let result = if let Some(ref rh) = ws_run {
+                    crate::langsmith::with_run_context(
+                        rh.context(),
+                        run_web_search(format!("ws-{idx}"), query, true, &deps_c),
+                    )
+                    .await
+                } else {
+                    run_web_search(format!("ws-{idx}"), query, true, &deps_c).await
+                };
+                if let Some(rh) = ws_run {
+                    let has_result = result.is_some();
+                    rh.finish_ok(json!({"has_result": has_result}), None);
+                }
+                result
+            }
         });
 
         let (ev_results, ws_results) = tokio::join!(join_all(ev_futures), join_all(ws_futures));
@@ -444,9 +493,52 @@ impl GraphRunner {
         recursion_limit: usize,
     ) -> Result<RunnerOutcome> {
         self.stop_signal.set_running(true);
-        let result = self
-            .run_inner(initial_state, thread_id, deps, recursion_limit)
-            .await;
+        let resumed = initial_state.is_none();
+        let issue_preview = initial_state
+            .as_ref()
+            .map(|s| s.user_message.chars().take(500).collect::<String>())
+            .unwrap_or_default();
+        let root_run = crate::langsmith::start_global_run(
+            "kestrel.diagnostic",
+            crate::langsmith::RunType::Chain,
+            json!({
+                "thread_id": thread_id,
+                "initial_problem": issue_preview,
+                "resumed": resumed,
+            }),
+            None,
+            vec!["kestrel".to_string(), "diagnostic".to_string()],
+            json!({
+                "thread_id": thread_id,
+                "mock_mode": deps.mock_mode,
+                "recursion_limit": recursion_limit,
+            }),
+        );
+        let result = if let Some(ref rr) = root_run {
+            crate::langsmith::with_run_context(
+                rr.context(),
+                self.run_inner(initial_state, thread_id, deps, recursion_limit),
+            )
+            .await
+        } else {
+            self.run_inner(initial_state, thread_id, deps, recursion_limit)
+                .await
+        };
+        if let Some(rr) = root_run {
+            match &result {
+                Ok(outcome) => rr.finish_ok(
+                    json!({
+                        "status": outcome.status,
+                        "paused_node": outcome.paused_node,
+                        "problem_resolved": outcome.final_state.problem_resolved,
+                        "visited_nodes": outcome.visited_nodes,
+                    }),
+                    None,
+                ),
+                Err(e) => rr.finish_err(&e.to_string(), None),
+            }
+        }
+        crate::langsmith::flush_global_tracer().await;
         self.stop_signal.set_running(false);
         result
     }
@@ -522,41 +614,66 @@ impl GraphRunner {
             )
             .await;
 
-            let update = match node_name.as_str() {
-                "intake" => node_intake(&mut state, deps).await,
-                "initiator" => node_initiator(&mut state, deps).await,
-                "hypothesis_generation" => node_hypothesis_generation(&mut state, deps).await,
-                "solution_generation" => node_solution_generation(&mut state, deps).await,
-                "script_generation" => node_script_generation(&mut state, deps).await,
-                "security_auditor" => node_security_auditor(&mut state, deps).await,
-                "rollback_info_collector" => node_rollback_info_collector(&mut state, deps).await,
-                "rollback_info_security_auditor" => {
-                    node_rollback_info_security_auditor(&mut state, deps).await
+            let node_run = crate::langsmith::start_global_run(
+                &node_name,
+                crate::langsmith::RunType::Chain,
+                json!({"thread_id": thread_id, "node": node_name, "step": steps}),
+                None,
+                vec!["kestrel".to_string(), "node".to_string()],
+                json!({"thread_id": thread_id, "step": steps}),
+            );
+            let node_ctx = node_run.as_ref().map(|rh| rh.context());
+            let node_fut = async {
+                match node_name.as_str() {
+                    "intake" => node_intake(&mut state, deps).await,
+                    "initiator" => node_initiator(&mut state, deps).await,
+                    "hypothesis_generation" => node_hypothesis_generation(&mut state, deps).await,
+                    "solution_generation" => node_solution_generation(&mut state, deps).await,
+                    "script_generation" => node_script_generation(&mut state, deps).await,
+                    "security_auditor" => node_security_auditor(&mut state, deps).await,
+                    "rollback_info_collector" => node_rollback_info_collector(&mut state, deps).await,
+                    "rollback_info_security_auditor" => {
+                        node_rollback_info_security_auditor(&mut state, deps).await
+                    }
+                    "rollback_info_runner" => node_rollback_info_runner(&mut state, deps).await,
+                    "rollback_infeasible_approval" => {
+                        node_rollback_infeasible_approval(&mut state, deps).await
+                    }
+                    "rollback_code_generation" => node_rollback_code_generation(&mut state, deps).await,
+                    "rollback_security_auditor" => {
+                        node_rollback_security_auditor(&mut state, deps).await
+                    }
+                    "script_completion" => node_script_completion(&mut state, deps).await,
+                    "script_runner" => node_script_runner(&mut state, deps).await,
+                    "code_output" => node_code_output(&mut state, deps).await,
+                    "auto_rollback" => node_auto_rollback(&mut state, deps).await,
+                    "rollback_failed_report" => node_rollback_failed_report(&mut state, deps).await,
+                    "verification_code_gen" => node_verification_code_gen(&mut state, deps).await,
+                    "verification_security_auditor" => {
+                        node_verification_security_auditor(&mut state, deps).await
+                    }
+                    "verification_runner" => node_verification_runner(&mut state, deps).await,
+                    "verification_output" => node_verification_output(&mut state, deps).await,
+                    "verification_human_approval" => {
+                        node_verification_human_approval(&mut state, deps).await
+                    }
+                    _ => Value::Null,
                 }
-                "rollback_info_runner" => node_rollback_info_runner(&mut state, deps).await,
-                "rollback_infeasible_approval" => {
-                    node_rollback_infeasible_approval(&mut state, deps).await
-                }
-                "rollback_code_generation" => node_rollback_code_generation(&mut state, deps).await,
-                "rollback_security_auditor" => {
-                    node_rollback_security_auditor(&mut state, deps).await
-                }
-                "script_completion" => node_script_completion(&mut state, deps).await,
-                "script_runner" => node_script_runner(&mut state, deps).await,
-                "code_output" => node_code_output(&mut state, deps).await,
-                "auto_rollback" => node_auto_rollback(&mut state, deps).await,
-                "rollback_failed_report" => node_rollback_failed_report(&mut state, deps).await,
-                "verification_code_gen" => node_verification_code_gen(&mut state, deps).await,
-                "verification_security_auditor" => {
-                    node_verification_security_auditor(&mut state, deps).await
-                }
-                "verification_runner" => node_verification_runner(&mut state, deps).await,
-                "verification_output" => node_verification_output(&mut state, deps).await,
-                "verification_human_approval" => {
-                    node_verification_human_approval(&mut state, deps).await
-                }
-                _ => break,
             };
+            let update = if let Some(ctx) = node_ctx {
+                crate::langsmith::with_run_context(ctx, node_fut).await
+            } else {
+                node_fut.await
+            };
+            if update.is_null() {
+                if let Some(rh) = node_run {
+                    rh.finish_ok(json!({"skipped": true}), None);
+                }
+                break;
+            }
+            if let Some(rh) = node_run {
+                rh.finish_ok(update.clone(), None);
+            }
 
             visited_nodes.push(node_name.clone());
             self.emit(
