@@ -67,6 +67,7 @@ fn sample_snapshot(cpu_pct: f64, mem_pct: f64, battery_pct: Option<u8>, ts_ms: i
             cpu_temp_c: Some(62.0),
             gpu_temp_c: Some(55.0),
         },
+        system_totals: Default::default(),
         top_processes: Vec::new(),
     }
 }
