@@ -1003,7 +1003,7 @@ where
 }
 
 fn current_token_stream_callback() -> Option<TokenStreamCallback> {
-    CURRENT_TOKEN_STREAM_CB.try_with(Arc::clone).ok()
+    CURRENT_TOKEN_STREAM_CB.try_with(std::sync::Arc::clone).ok()
 }
 
 /// Validate a Tavily API key with a minimal live search request.
