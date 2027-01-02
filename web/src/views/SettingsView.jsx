@@ -66,7 +66,7 @@ export function SettingsView({
       <div className="card">
         <div className="card-header">
           <span className="card-title">Appearance</span>
-          <span className="muted">Synced with FixAI Rust themes</span>
+          <span className="muted">Synced with Kestrel Rust themes</span>
         </div>
         <div className="theme-pills">
           {[

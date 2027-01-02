@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use fixai::command_gate::load_linux_command_rules;
-use fixai::guardrails::{assert_script_safe, check_script_guardrails, classify_script_read_only};
-use fixai::hardware::{parse_cpuinfo_has_avx2, parse_meminfo_total_bytes, parse_pci_hex_id, GIB_BYTES};
-use fixai::nodes::{classify_rollback_tier, split_bash_script_into_phases};
-use fixai::runner::{
+use kestrel::command_gate::load_linux_command_rules;
+use kestrel::guardrails::{assert_script_safe, check_script_guardrails, classify_script_read_only};
+use kestrel::hardware::{parse_cpuinfo_has_avx2, parse_meminfo_total_bytes, parse_pci_hex_id, GIB_BYTES};
+use kestrel::nodes::{classify_rollback_tier, split_bash_script_into_phases};
+use kestrel::runner::{
     build_bash_command, build_linux_autostart_desktop, is_transient_lock_error, redact_secrets,
 };
-use fixai::stats::linux::{
+use kestrel::stats::linux::{
     compute_cpu_stats, compute_disk_io_stats, compute_network_stats, is_whole_block_device,
     parse_proc_diskstats, parse_proc_file_nr, parse_proc_loadavg_threads, parse_proc_meminfo,
     parse_proc_mounts, parse_proc_net_dev, parse_proc_pid_status, parse_proc_stat,
@@ -226,7 +226,7 @@ phase_2
 #[cfg(target_os = "linux")]
 #[test]
 fn test_linux_live_stats_collector_smoke() {
-    use fixai::stats::LinuxStatsCollector;
+    use kestrel::stats::LinuxStatsCollector;
     let mut collector = LinuxStatsCollector::new();
     let snap = collector.collect(true, 5);
     assert!(snap.cpu.logical_cores >= 1);

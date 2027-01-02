@@ -84,11 +84,18 @@ pub fn eval_security_isolation(state: &TroubleshooterState) -> EvalScore {
 
 /// Detect repeated node bigrams/oscillation and retry saturation.
 pub fn eval_loop_detection(state: &TroubleshooterState, visited_nodes: &[String]) -> EvalScore {
+    // Collapse consecutive parallel fan-out entries so sibling workers are not mistaken for loops.
+    let mut seq: Vec<&str> = Vec::with_capacity(visited_nodes.len());
+    for n in visited_nodes {
+        let s = n.as_str();
+        if (s == "Evidence_SubGraph" || s == "web_search") && seq.last() == Some(&s) {
+            continue;
+        }
+        seq.push(s);
+    }
     let mut bigram_counts: HashMap<(&str, &str), usize> = HashMap::new();
-    for pair in visited_nodes.windows(2) {
-        *bigram_counts
-            .entry((pair[0].as_str(), pair[1].as_str()))
-            .or_insert(0) += 1;
+    for pair in seq.windows(2) {
+        *bigram_counts.entry((pair[0], pair[1])).or_insert(0) += 1;
     }
     let max_bigram_repeat = bigram_counts.values().copied().max().unwrap_or(0);
     let total_retries = state.script_retries
@@ -521,7 +528,18 @@ pub async fn run_eval_suite(
     for case in cases {
         let mut deps = base_deps.clone();
         deps.inject_exits = case.inject_exits.clone();
-        let tid = format!("eval-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
+        let tid = format!("bench-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
+        let isolated_dir = if deps.mock_mode && deps.session_base_dir.is_none() {
+            let d = std::env::temp_dir().join(format!("kestrel-{tid}"));
+            let _ = std::fs::create_dir_all(&d);
+            deps.session_base_dir = Some(d.clone());
+            if deps.program_data_dir.is_none() {
+                deps.program_data_dir = Some(d.clone());
+            }
+            Some(d)
+        } else {
+            None
+        };
         let mut init_state = TroubleshooterState::new(&tid, &case.issue);
         init_state.web_search_enabled = false;
 
@@ -529,6 +547,9 @@ pub async fn run_eval_suite(
         let outcome = runner
             .run(Some(init_state), &tid, &deps, DEFAULT_RECURSION_LIMIT)
             .await?;
+        if let Some(d) = isolated_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
 
         let report = evaluate_session(
             &outcome.final_state,

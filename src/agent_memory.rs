@@ -10,6 +10,8 @@
 //! - `RunBudget` — tracks LLM calls, estimated tokens, and wall-clock time per run.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,6 +22,32 @@ use sha2::{Digest, Sha256};
 use crate::db::{AgentMemoryRow, DatabaseManager};
 use crate::langsmith::redact_langsmith_text;
 use crate::state::TroubleshooterState;
+
+tokio::task_local! {
+    static ACTIVE_BUDGET: Arc<Mutex<RunBudget>>;
+}
+
+/// Run an async future with a live `RunBudget` scoped to the current task.
+pub async fn with_run_budget<F: Future>(budget: Arc<Mutex<RunBudget>>, fut: F) -> F::Output {
+    ACTIVE_BUDGET.scope(budget, fut).await
+}
+
+/// Record LLM request/response byte counts against the active task-local `RunBudget` (if any).
+pub fn record_global_llm_usage(input_bytes: usize, output_bytes: usize) {
+    let _ = ACTIVE_BUDGET.try_with(|b| {
+        if let Ok(mut guard) = b.lock() {
+            guard.record_llm_call(input_bytes, output_bytes);
+        }
+    });
+}
+
+/// Check whether the active task-local `RunBudget` (if any) has been exceeded.
+pub fn check_global_budget_exceeded() -> Option<String> {
+    ACTIVE_BUDGET
+        .try_with(|b| b.lock().ok().and_then(|guard| guard.check_exceeded()))
+        .ok()
+        .flatten()
+}
 
 /// Category of persisted cross-session memory item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,7 +395,7 @@ impl RunBudget {
     pub fn new(max_llm_calls: usize, max_estimated_tokens: usize, max_wall_time: Duration) -> Self {
         Self {
             max_llm_calls: max_llm_calls.max(1),
-            max_estimated_tokens: max_estimated_tokens.max(100),
+            max_estimated_tokens: max_estimated_tokens.max(1),
             max_wall_time,
             llm_calls: 0,
             estimated_tokens: 0,

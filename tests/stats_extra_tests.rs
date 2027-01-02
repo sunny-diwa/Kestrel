@@ -2,8 +2,8 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fixai::db::DatabaseManager;
-use fixai::stats::{
+use kestrel::db::DatabaseManager;
+use kestrel::stats::{
     build_diagnostic_context, collect_host_info, export_history_csv, export_history_json,
     format_uptime, AlarmDispatcher, AlarmEngine, AlarmEvent, AlarmOperator, AlarmRule,
     AlarmSeverity, CpuStats, JsonlFileAlarmSink, MemoryStats, MetricKind, MetricTrend,

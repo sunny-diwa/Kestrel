@@ -201,7 +201,7 @@ pub fn langsmith_config_from_env(dev_mode: bool) -> Result<Option<LangSmithConfi
 fn x_api_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(x-api-key['\":\s=]+)[A-Za-z0-9._-]{8,}")
+        Regex::new(r#"(?i)(x-api-key['":\s=]+)[A-Za-z0-9._-]{8,}"#)
             .expect("valid x-api-key redaction regex")
     })
 }

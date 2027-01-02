@@ -65,12 +65,14 @@ pub struct CrashLockStatus {
     pub orphaned_session: Option<SessionRecord>,
 }
 
-/// Return the FixAI local application data directory (`%LOCALAPPDATA%\FixAI`, `$XDG_DATA_HOME/FixAI`, or `FIXAI_STORAGE_DIR`).
+/// Return the Kestrel local application data directory (`KESTREL_STORAGE_DIR`, legacy `FIXAI_STORAGE_DIR`, `%LOCALAPPDATA%\FixAI`, or `$XDG_DATA_HOME/FixAI`).
 pub fn get_app_data_dir() -> PathBuf {
-    if let Ok(override_dir) = env::var("FIXAI_STORAGE_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    for var in ["KESTREL_STORAGE_DIR", "FIXAI_STORAGE_DIR"] {
+        if let Ok(override_dir) = env::var(var) {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
     if let Ok(local_app_data) = env::var("LOCALAPPDATA") {

@@ -1,7 +1,7 @@
 /**
- * Minimal WebSocket IPC client matching FixAI Rust `src/protocol.rs` WSEnvelope format.
+ * Minimal WebSocket IPC client matching Kestrel Rust `src/protocol.rs` WSEnvelope format.
  */
-export class FixAIIpcClient {
+export class KestrelIpcClient {
   constructor() {
     this.ws = null;
     this.seq = 0;
@@ -49,6 +49,8 @@ export class FixAIIpcClient {
         this.send('get_settings', {});
         this.send('get_approval_history', { limit: 50 });
         this.send('get_open_exposures', { only_open: true });
+        this.send('get_eval_results', { limit: 50 });
+        this.send('get_agent_memory', { limit: 100 });
       };
 
       ws.onmessage = (event) => {

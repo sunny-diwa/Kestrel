@@ -1,7 +1,7 @@
-use fixai::llm_factory::{
+use kestrel::llm_factory::{
     parse_dotenv_line, resolve_cloud_provider_settings, supports_reasoning,
 };
-use fixai::models_dev_manager::{
+use kestrel::models_dev_manager::{
     default_provider_base_url, GROQ_BASE_URL, GROQ_DEFAULT_MODEL, GROQ_MODELS, NVIDIA_BASE_URL,
 };
 

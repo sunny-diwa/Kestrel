@@ -126,7 +126,7 @@ export function nextDemoSnapshot(prev, tick) {
       handle_count: 78420 + (tick % 90),
     },
     top_processes: [
-      { pid: 4120, name: 'fixai.exe', memory_bytes: 14 * MIB },
+      { pid: 4120, name: 'kestrel.exe', memory_bytes: 14 * MIB },
       { pid: 11284, name: 'Code.exe', memory_bytes: 1.4 * GIB },
       { pid: 8920, name: 'chrome.exe', memory_bytes: 2.1 * GIB },
       { pid: 2208, name: 'dwm.exe', memory_bytes: 340 * MIB },
