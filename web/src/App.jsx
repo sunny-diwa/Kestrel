@@ -78,6 +78,7 @@ export function App() {
   ]);
   const [langsmithActive, setLangsmithActive] = useState(false);
   const [feedbackAck, setFeedbackAck] = useState(false);
+  const [streamPreview, setStreamPreview] = useState('');
   const approvalModeRef = useRef('read_auto_write_approval');
 
   // Workbench state
@@ -185,7 +186,18 @@ export function App() {
           if (p.status) setAgentStatus(p.status);
           break;
         case 'chat_reply':
+          setStreamPreview('');
           setMessages((prev) => [...prev, { role: 'agent', text: p.text || '' }]);
+          break;
+        case 'llm_token':
+          if (typeof p.delta === 'string' && p.delta.length > 0) {
+            setStreamPreview((prev) => (prev + p.delta).slice(-240));
+          }
+          break;
+        case 'command_output_chunk':
+          if (typeof p.chunk === 'string' && p.chunk.length > 0) {
+            setStreamPreview((prev) => (prev + '\n' + p.chunk).slice(-240));
+          }
           break;
         case 'agent_question':
           setPendingQuestion(p);
@@ -712,6 +724,11 @@ export function App() {
         <header className="topbar">
           <div className="topbar-title">{TABS.find((t) => t.id === tab)?.label}</div>
           <div className="topbar-meta">
+            {streamPreview && (
+              <span className="badge info" title={streamPreview}>
+                Live: {streamPreview.trim().slice(-32)}
+              </span>
+            )}
             <span className="badge">CPU {formatMetricValue('cpu_usage_pct', snapshot?.cpu.total_usage_pct)}</span>
             <span className="badge">RAM {formatMetricValue('memory_usage_pct', snapshot?.memory.usage_pct)}</span>
             {firingCount > 0 && <span className="badge firing">{firingCount} Alarm{firingCount > 1 ? 's' : ''}</span>}
