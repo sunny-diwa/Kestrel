@@ -19,7 +19,7 @@ Single-binary native Rust engine supporting **Windows** (`powershell.exe`) and *
   - `src/runner.rs` — Watchdog execution, Win32 Job Objects / Unix isolated process groups (`process_group(0)` + `killpg`), owner-only ACL/`0600` perms, secret redaction, reboot handshake.
 - **Persistence:** `src/db.rs` — WAL-mode SQLite (`chat_sessions`, `app_config`, `conversation_log`, `conversation_delta`, `graph_checkpoints`, `stats_alarm_rules`, `stats_alarm_events`, `command_approval_log`, `open_exposures`).
 - **Telemetry & Alarms (`src/stats/`):** `windows.rs` (Win32/DXGI), `linux.rs` (`/proc`, `/sys`, `statvfs`), `alarms.rs`, `analytics.rs`, `notifications.rs` (toast, `notify-send`, webhook, JSONL), `export.rs`, `service.rs`.
-- **LLM & Offline Stack:** `src/llm_factory.rs`, `src/external_llm_manager.rs`, `src/models_dev_manager.rs`, `src/llama_manager.rs`, `src/offline_manifest_verifier.rs`, `src/credentials.rs`, `src/hardware.rs`.
+- **LLM, Tracing & Offline Stack:** `src/llm_factory.rs`, `src/langsmith.rs` (opt-in native `POST /runs/batch` tracer with secret redaction & `tokio::task_local!` nesting), `src/external_llm_manager.rs`, `src/models_dev_manager.rs`, `src/llama_manager.rs`, `src/offline_manifest_verifier.rs`, `src/credentials.rs`, `src/hardware.rs`.
 - **Web UI (`web/`):** `src/App.jsx`, `src/lib/ipc.js`, `src/views/{Overview,Alarms,Workbench,Sessions,Settings}View.jsx`.
 
 ## Non-Negotiable Security Invariants
