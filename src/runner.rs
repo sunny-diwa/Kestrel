@@ -655,7 +655,7 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
         return String::new();
     };
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 8192];
     let mut truncated = false;
     loop {
         match r.read(&mut buf).await {
@@ -763,14 +763,14 @@ pub async fn run_phase_with_watchdog(
         const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let run_fut = async {
+        let run_fut = Box::pin(async {
             let (out, err, status) = tokio::join!(
                 read_bounded_pipe(stdout_pipe, MAX_PIPE_BYTES),
                 read_bounded_pipe(stderr_pipe, MAX_PIPE_BYTES),
                 child.wait()
             );
             (status, out, err)
-        };
+        });
 
         match tokio::time::timeout(timeout_dur, run_fut).await {
             Ok((Ok(status), out, err)) => {
