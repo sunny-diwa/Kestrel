@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    branches: [main, "fix/**"]
+    branches: [main, "fix/**", "refactor/**"]
 
 permissions:
   contents: read
@@ -31,14 +31,17 @@ jobs:
           git remote add origin "https://github.com/${REPO_SLUG}.git"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check all targets
         run: cargo check --all-targets
       - name: Run tests
         run: cargo test --no-fail-fast
+      - name: Check formatting (informational)
+        continue-on-error: true
+        run: cargo fmt --check
       - name: Run clippy (informational)
         continue-on-error: true
         run: cargo clippy --all-targets
@@ -59,7 +62,7 @@ jobs:
           git remote add origin "https://github.com/${REPO_SLUG}.git"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
           git checkout --detach FETCH_HEAD
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
           cache: npm
@@ -83,6 +86,9 @@ jobs:
           - os: windows-latest
             artifact: kestrel-windows-x86_64.exe
             bin: target/release/kestrel.exe
+          - os: macos-latest
+            artifact: kestrel-macos-universal
+            bin: target/release/kestrel
     steps:
       - name: Checkout repository (SHA-256 safe)
         shell: bash
@@ -95,12 +101,22 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build stripped release binary
         run: cargo build --release
+      - name: Generate SHA-256 checksum
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.bin }}" > "${{ matrix.artifact }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.bin }}" > "${{ matrix.artifact }}.sha256"
+          fi
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.bin }}
+          path: |
+            ${{ matrix.bin }}
+            ${{ matrix.artifact }}.sha256
