@@ -191,8 +191,6 @@ impl FixAIServer {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::var("FIXAI_IPC_NONCE").ok().filter(|s| !s.is_empty()))
-            .ok()
-            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 let mut b = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut b);
