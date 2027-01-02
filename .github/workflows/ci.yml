@@ -18,7 +18,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 safe)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          REF_NAME: ${{ github.event.pull_request.head.ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO_SLUG}.git"
+          git fetch --depth=1 origin "refs/heads/${REF_NAME}:refs/remotes/origin/${REF_NAME}"
+          git checkout --detach "refs/remotes/origin/${REF_NAME}"
+          git remote set-url origin "https://github.com/${REPO_SLUG}.git"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -35,7 +46,18 @@ jobs:
     name: Web UI (Vite build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 safe)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          REF_NAME: ${{ github.event.pull_request.head.ref || github.ref_name }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO_SLUG}.git"
+          git fetch --depth=1 origin "refs/heads/${REF_NAME}:refs/remotes/origin/${REF_NAME}"
+          git checkout --detach "refs/remotes/origin/${REF_NAME}"
+          git remote set-url origin "https://github.com/${REPO_SLUG}.git"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
