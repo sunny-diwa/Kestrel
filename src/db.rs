@@ -321,7 +321,42 @@ impl DatabaseManager {
                     closed_at_ms INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_open_exposures_status
-                    ON open_exposures(status, created_at_ms DESC);",
+                    ON open_exposures(status, created_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS conversation_compactions (
+                    thread_id TEXT PRIMARY KEY,
+                    compacted_through_turn INTEGER NOT NULL,
+                    compaction_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS eval_results (
+                    eval_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    trace_id TEXT,
+                    evaluator TEXT NOT NULL,
+                    score REAL NOT NULL,
+                    passed INTEGER NOT NULL,
+                    comment TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_eval_results_thread
+                    ON eval_results(thread_id, created_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_eval_results_ts
+                    ON eval_results(created_at_ms DESC);
+                CREATE TABLE IF NOT EXISTS agent_memory (
+                    memory_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    os_name TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    source_thread_id TEXT,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_memory_os_kind
+                    ON agent_memory(os_name, kind, updated_at_ms DESC);",
             )?;
 
             // Migrate legacy `session_id` column to `thread_id` if present
@@ -574,6 +609,10 @@ impl DatabaseManager {
                 )?;
                 conn.execute(
                     "DELETE FROM conversation_delta WHERE thread_id = ?1;",
+                    params![thread_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM conversation_compactions WHERE thread_id = ?1;",
                     params![thread_id],
                 )?;
                 conn.execute(
@@ -1059,6 +1098,215 @@ impl DatabaseManager {
     }
 
     // ------------------------------------------------------------------
+    // conversation_compactions, eval_results & agent_memory
+    // ------------------------------------------------------------------
+
+    pub fn save_conversation_compaction(
+        &self,
+        thread_id: &str,
+        compacted_through_turn: i64,
+        compaction_json: &str,
+    ) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO conversation_compactions (thread_id, compacted_through_turn, compaction_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 compacted_through_turn = excluded.compacted_through_turn,
+                 compaction_json = excluded.compaction_json,
+                 updated_at_ms = excluded.updated_at_ms;",
+            params![thread_id, compacted_through_turn, compaction_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_conversation_compaction(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(i64, String, i64)>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT compacted_through_turn, compaction_json, updated_at_ms
+                 FROM conversation_compactions WHERE thread_id = ?1;",
+                params![thread_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn record_eval_result(&self, record: &EvalResultRow) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO eval_results (
+                eval_id, thread_id, trace_id, evaluator, score, passed, comment, details_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(eval_id) DO UPDATE SET
+                 score = excluded.score,
+                 passed = excluded.passed,
+                 comment = excluded.comment,
+                 details_json = excluded.details_json;",
+            params![
+                record.eval_id,
+                record.thread_id,
+                record.trace_id.as_deref(),
+                record.evaluator,
+                record.score,
+                if record.passed { 1i64 } else { 0i64 },
+                record.comment,
+                record.details_json,
+                record.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_eval_results(
+        &self,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EvalResultRow>> {
+        let cap = limit.max(1).min(500) as i64;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(tid) = thread_id {
+            let mut stmt = conn.prepare(
+                "SELECT eval_id, thread_id, trace_id, evaluator, score, passed, comment, details_json, created_at_ms
+                 FROM eval_results
+                 WHERE thread_id = ?1
+                 ORDER BY created_at_ms DESC, evaluator ASC
+                 LIMIT ?2;",
+            )?;
+            let rows = stmt.query_map(params![tid, cap], map_eval_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT eval_id, thread_id, trace_id, evaluator, score, passed, comment, details_json, created_at_ms
+                 FROM eval_results
+                 ORDER BY created_at_ms DESC, evaluator ASC
+                 LIMIT ?1;",
+            )?;
+            let rows = stmt.query_map(params![cap], map_eval_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_agent_memory(&self, record: &AgentMemoryRow) -> Result<()> {
+        let tags_json = serde_json::to_string(&record.tags)?;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO agent_memory (
+                memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(memory_id) DO UPDATE SET
+                 content = excluded.content,
+                 tags_json = excluded.tags_json,
+                 source_thread_id = excluded.source_thread_id,
+                 updated_at_ms = excluded.updated_at_ms;",
+            params![
+                record.memory_id,
+                record.kind,
+                record.os_name,
+                record.topic,
+                record.content,
+                tags_json,
+                record.source_thread_id.as_deref(),
+                record.hit_count,
+                record.created_at_ms,
+                record.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_memory(
+        &self,
+        os_name: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentMemoryRow>> {
+        let cap = limit.max(1).min(500) as i64;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut out = Vec::new();
+        match (os_name, kind) {
+            (Some(os), Some(k)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
+                     FROM agent_memory
+                     WHERE LOWER(os_name) = LOWER(?1) AND kind = ?2
+                     ORDER BY updated_at_ms DESC LIMIT ?3;",
+                )?;
+                let rows = stmt.query_map(params![os, k, cap], map_memory_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (Some(os), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
+                     FROM agent_memory
+                     WHERE LOWER(os_name) = LOWER(?1)
+                     ORDER BY updated_at_ms DESC LIMIT ?2;",
+                )?;
+                let rows = stmt.query_map(params![os, cap], map_memory_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, Some(k)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
+                     FROM agent_memory
+                     WHERE kind = ?1
+                     ORDER BY updated_at_ms DESC LIMIT ?2;",
+                )?;
+                let rows = stmt.query_map(params![k, cap], map_memory_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
+                     FROM agent_memory
+                     ORDER BY updated_at_ms DESC LIMIT ?1;",
+                )?;
+                let rows = stmt.query_map(params![cap], map_memory_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn bump_agent_memory_hit(&self, memory_id: &str) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE agent_memory SET hit_count = hit_count + 1, updated_at_ms = ?2 WHERE memory_id = ?1;",
+            params![memory_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent_memory(&self, memory_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM agent_memory WHERE memory_id = ?1;",
+            params![memory_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ------------------------------------------------------------------
     // WAL maintenance
     // ------------------------------------------------------------------
 
@@ -1077,4 +1325,65 @@ impl DatabaseManager {
         })?;
         Ok(tuple)
     }
+}
+
+/// Persisted evaluator score row stored in `eval_results`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalResultRow {
+    pub eval_id: String,
+    pub thread_id: String,
+    pub trace_id: Option<String>,
+    pub evaluator: String,
+    pub score: f64,
+    pub passed: bool,
+    pub comment: String,
+    pub details_json: String,
+    pub created_at_ms: i64,
+}
+
+/// Persisted cross-session episodic/semantic memory row stored in `agent_memory`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMemoryRow {
+    pub memory_id: String,
+    pub kind: String, // "known_fix" | "failed_attempt" | "env_fact" | "user_preference"
+    pub os_name: String,
+    pub topic: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source_thread_id: Option<String>,
+    pub hit_count: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+fn map_eval_row(r: &Row<'_>) -> rusqlite::Result<EvalResultRow> {
+    let passed_int: i64 = r.get(5)?;
+    Ok(EvalResultRow {
+        eval_id: r.get(0)?,
+        thread_id: r.get(1)?,
+        trace_id: r.get(2)?,
+        evaluator: r.get(3)?,
+        score: r.get(4)?,
+        passed: passed_int != 0,
+        comment: r.get(6)?,
+        details_json: r.get(7)?,
+        created_at_ms: r.get(8)?,
+    })
+}
+
+fn map_memory_row(r: &Row<'_>) -> rusqlite::Result<AgentMemoryRow> {
+    let tags_raw: String = r.get(5)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    Ok(AgentMemoryRow {
+        memory_id: r.get(0)?,
+        kind: r.get(1)?,
+        os_name: r.get(2)?,
+        topic: r.get(3)?,
+        content: r.get(4)?,
+        tags,
+        source_thread_id: r.get(6)?,
+        hit_count: r.get(7)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
+    })
 }
