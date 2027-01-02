@@ -291,6 +291,11 @@ impl WindowsJobObject {
     }
 }
 
+#[cfg(windows)]
+unsafe impl Send for WindowsJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsJobObject {}
+
 #[cfg(all(unix, not(windows)))]
 pub struct WindowsJobObject {
     pgid: Option<libc::pid_t>,

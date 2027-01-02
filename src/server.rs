@@ -595,12 +595,12 @@ impl FixAIServer {
                 || origin.starts_with("http://[::1]")
                 || origin.starts_with("https://[::1]");
             if !origin_allowed {
-                let mut err: ErrorResponse = Response::new(Some("Forbidden Origin\n".to_string()));
+                let mut err: ErrorResponse = ErrorResponse::new(Some("Forbidden Origin\n".to_string()));
                 *err.status_mut() = StatusCode::FORBIDDEN;
                 return Err(err);
             }
             if !(header_valid || query_valid) {
-                let mut err: ErrorResponse = Response::new(Some("Unauthorized\n".to_string()));
+                let mut err: ErrorResponse = ErrorResponse::new(Some("Unauthorized\n".to_string()));
                 *err.status_mut() = StatusCode::UNAUTHORIZED;
                 return Err(err);
             }
@@ -1605,7 +1605,8 @@ impl FixAIServer {
         let req_id = env.request_id.clone();
         let payload = Value::Object(env.payload);
 
-        let res: Result<()> = match ev {
+        let res: Result<()> = async {
+            match ev {
             CLIENT_EVENT_INTAKE_CHAT => {
                 let parsed: IntakeChatPayload = serde_json::from_value(payload)?;
                 if parsed.new_session {
@@ -1624,7 +1625,7 @@ impl FixAIServer {
                             req_id,
                             Some(client_id),
                         );
-                        return;
+                        return Ok(());
                     }
                 }
                 let tid = {
@@ -1733,7 +1734,7 @@ impl FixAIServer {
                             req_id,
                             Some(client_id),
                         );
-                        return;
+                        return Ok(());
                     }
                 }
                 let promoted_tid = parsed
@@ -1809,7 +1810,7 @@ impl FixAIServer {
                 if let Some(runner) = self.runner.lock().await.as_ref() {
                     if runner.is_running() {
                         runner.request_stop();
-                        return;
+                        return Ok(());
                     }
                 }
                 let paused = self.state.lock().await.paused_node.clone();
@@ -1830,7 +1831,7 @@ impl FixAIServer {
                         req_id,
                         Some(client_id),
                     );
-                    return;
+                    return Ok(());
                 };
                 self.send_to(
                     SERVER_EVENT_STATUS_CHANGE,
@@ -1898,15 +1899,15 @@ impl FixAIServer {
                             Some(client_id),
                         );
                     }
-                    return;
+                    return Ok(());
                 }
                 if let Some(tid) = parsed.question_id.strip_prefix("crash_lock:") {
                     self.reconcile_orphaned_session(tid, "resume", req_id, client_id)
                         .await;
-                    return;
+                    return Ok(());
                 }
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 let conv = self.build_conversation_handler().await;
                 let turn = conv.handle_yes_reply(&tid, &parsed.question_id).await;
@@ -1926,10 +1927,10 @@ impl FixAIServer {
                 if let Some(tid) = parsed.question_id.strip_prefix("crash_lock:") {
                     self.reconcile_orphaned_session(tid, "rollback", req_id, client_id)
                         .await;
-                    return;
+                    return Ok(());
                 }
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 if parsed.question_id == "hypothesis_limit_hit" {
                     self.db_manager
@@ -1940,7 +1941,7 @@ impl FixAIServer {
                         req_id,
                         None,
                     );
-                    return;
+                    return Ok(());
                 }
                 let conv = self.build_conversation_handler().await;
                 let turn = conv
@@ -1959,7 +1960,7 @@ impl FixAIServer {
             }
             CLIENT_EVENT_RESUME_WITH_CHANGES => {
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 let conv = self.build_conversation_handler().await;
                 let delta = conv.get_uncommitted_delta(&tid);
@@ -1978,7 +1979,7 @@ impl FixAIServer {
             }
             CLIENT_EVENT_RESUME_WITHOUT_CHANGES => {
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 let _ = self.db_manager.clear_conversation_delta(&tid);
                 if let Some(gate) = self.approval_gate.lock().await.as_ref() {
@@ -1995,7 +1996,7 @@ impl FixAIServer {
             }
             CLIENT_EVENT_PROBLEM_SOLVED => {
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 let conv = self.build_conversation_handler().await;
                 conv.record_turn(&tid, "user", "Solved");
@@ -2016,7 +2017,7 @@ impl FixAIServer {
             }
             CLIENT_EVENT_PROBLEM_NOT_SOLVED => {
                 let Some(tid) = self.state.lock().await.active_thread_id.clone() else {
-                    return;
+                    return Ok(());
                 };
                 let reason = payload
                     .get("reason")
@@ -2136,7 +2137,7 @@ impl FixAIServer {
                                 req_id,
                                 Some(client_id),
                             );
-                            return;
+                            return Ok(());
                         }
                     }
                     let llama = self.llama_manager.lock().await;
@@ -2296,7 +2297,7 @@ impl FixAIServer {
                             );
                         }
                         self.send_to(SERVER_EVENT_SETTINGS_DATA, err_p, req_id, Some(client_id));
-                        return;
+                        return Ok(());
                     }
                 }
                 self.db_manager.set_config(
@@ -2375,7 +2376,7 @@ impl FixAIServer {
                         req_id,
                         Some(client_id),
                     );
-                    return;
+                    return Ok(());
                 }
                 self.state.lock().await.active_thread_id = Some(tid.to_string());
                 self.send_sync_state(tid, req_id, client_id).await;
@@ -3011,7 +3012,8 @@ impl FixAIServer {
                 );
                 Ok(())
             }
-        };
+            }
+        }.await;
 
         if let Err(e) = res {
             self.send_to(
