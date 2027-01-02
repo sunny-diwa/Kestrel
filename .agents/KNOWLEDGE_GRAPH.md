@@ -12,6 +12,14 @@ flowchart TD
     Server --> Protocol["src/protocol.rs"]
     Server --> DB["src/db.rs (SQLite WAL)"]
     Server --> Conv["src/conversation_handler.rs"]
+    Conv --> Compactor["src/context_compactor.rs (Rolling Compaction)"]
+    Conv --> Memory["src/agent_memory.rs (Episodic Memory, LoopGuard, RunBudget)"]
+    Graph --> Memory
+    Graph --> Evals["src/evaluators.rs (6 Evaluators + Judge + Golden Suite)"]
+    Evals --> LangSmith
+    Compactor --> DB
+    Memory --> DB
+    Evals --> DB
     Server --> Gate["src/command_gate.rs (CommandApprovalGate)"]
     Server --> Graph["src/graph.rs (GraphRunner)"]
     Server --> StatsSvc
@@ -63,11 +71,13 @@ flowchart LR
 ## Key SQLite Tables (`src/db.rs`)
 - `app_config` — persistent settings (`approval_mode`, `theme`, `execution_mode`, `selected_provider`, `selected_model`, `external_endpoint_url`, `web_search_enabled`).
 - `chat_sessions` — session metadata + partial unique index `idx_single_active`.
-- `conversation_log` / `conversation_delta` — chat history and staged steering deltas.
+- `conversation_log` / `conversation_delta` / `conversation_compactions` — chat history, staged steering deltas, and incremental structured compaction checkpoints.
 - `graph_checkpoints` — serialized `TroubleshooterState` + `next_node` for safe-stop & post-reboot resume.
 - `stats_alarm_rules` / `stats_alarm_events` — per-metric alarm thresholds and trigger/resolve history.
 - `command_approval_log` — immutable audit trail of blocked, auto-allowed, approved, and denied commands.
 - `open_exposures` — tracks any temporary port/firewall/remote-access exposure and its mandatory `reclose_commands`.
+- `eval_results` — persisted deterministic & LLM-judge evaluation scores per session (`trace_id`-linked for LangSmith feedback).
+- `agent_memory` — cross-session secret-redacted episodic memory (`known_fix`, `failed_attempt`, `env_fact`, `user_preference`).
 
 ## Platform Dispatch Matrix
 | Capability | Windows | Linux |
