@@ -9,12 +9,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use fixai::langsmith::{
+use kestrel::langsmith::{
     format_dotted_order_segment, redact_value, set_global_tracer, with_run_context,
     LangSmithConfig, LangSmithTracer, RunType,
 };
-use fixai::llm_factory::{ChatClient, HttpChatClient};
-use fixai::runner::build_sanitized_env_from;
+use kestrel::llm_factory::{ChatClient, HttpChatClient};
+use kestrel::runner::build_sanitized_env_from;
 
 /// Spin up a one-shot/multi-request loopback HTTP server capturing raw headers + JSON bodies.
 async fn spawn_mock_http_server(

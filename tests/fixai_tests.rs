@@ -3,22 +3,22 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-use fixai::conversation_handler::extract_mock_delta;
-use fixai::credentials::mask_secret;
-use fixai::db::DatabaseManager;
-use fixai::graph::{GraphRunner, DEFAULT_RECURSION_LIMIT};
-use fixai::guardrails::{assert_script_safe, check_script_guardrails, is_script_allowed};
-use fixai::hardware::{
+use kestrel::conversation_handler::extract_mock_delta;
+use kestrel::credentials::mask_secret;
+use kestrel::db::DatabaseManager;
+use kestrel::graph::{GraphRunner, DEFAULT_RECURSION_LIMIT};
+use kestrel::guardrails::{assert_script_safe, check_script_guardrails, is_script_allowed};
+use kestrel::hardware::{
     classify_gpu, is_offline_ai_eligible, recommend_offline_tier, select_backend_preferences,
     GIB_BYTES, VENDOR_AMD, VENDOR_INTEL, VENDOR_MICROSOFT, VENDOR_NVIDIA,
 };
-use fixai::nodes::{classify_rollback_tier, split_script_into_phases, RuntimeDependencies};
-use fixai::offline_manifest_verifier::{
+use kestrel::nodes::{classify_rollback_tier, split_script_into_phases, RuntimeDependencies};
+use kestrel::offline_manifest_verifier::{
     calculate_upgrade_storage, safe_extract_zip, verify_offline_manifest,
     DEFAULT_DOWNLOAD_BUFFER_BYTES, PUBLIC_KEY_B64,
 };
-use fixai::runner::{build_sanitized_env_from, classify_exit_code, redact_secrets};
-use fixai::state::{
+use kestrel::runner::{build_sanitized_env_from, classify_exit_code, redact_secrets};
+use kestrel::state::{
     apply_delta_to_state, build_security_auditor_inputs, delta_to_state_patch, ConversationDelta,
     HypothesisPhase, TroubleshooterState,
 };

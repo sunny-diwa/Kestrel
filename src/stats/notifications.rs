@@ -134,9 +134,9 @@ impl AlarmSink for WindowsToastAlarmSink {
         #[cfg(windows)]
         {
             let title = if event.kind == "resolved" {
-                "FixAI Stats — Alarm Resolved".to_string()
+                "Kestrel Stats — Alarm Resolved".to_string()
             } else {
-                format!("FixAI Stats — {:?} Alarm", event.severity)
+                format!("Kestrel Stats — {:?} Alarm", event.severity)
             };
             let body = crate::runner::escape_ps_single_quoted(&event.message);
             let safe_title = crate::runner::escape_ps_single_quoted(&title);
@@ -147,7 +147,7 @@ impl AlarmSink for WindowsToastAlarmSink {
                  $nodes.Item(0).AppendChild($xml.CreateTextNode('{safe_title}')) > $null; \
                  $nodes.Item(1).AppendChild($xml.CreateTextNode('{body}')) > $null; \
                  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('FixAI').Show($toast)"
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Kestrel').Show($toast)"
             );
             let _ = tokio::task::spawn_blocking(move || {
                 let cmd = crate::runner::build_powershell_command(&script);

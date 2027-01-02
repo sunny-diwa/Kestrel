@@ -1,4 +1,4 @@
-//! Primary CLI entry point for the FixAI Rust diagnostic engine.
+//! Primary CLI entry point for the Kestrel Rust diagnostic & telemetry engine.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,23 +9,23 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use uuid::Uuid;
 
-use fixai::db::{get_app_data_dir, get_default_db_path, DatabaseManager};
-use fixai::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
-use fixai::nodes::RuntimeDependencies;
+use kestrel::db::{get_app_data_dir, get_default_db_path, DatabaseManager};
+use kestrel::graph::{prepare_post_reboot_resume, GraphRunner, DEFAULT_RECURSION_LIMIT};
+use kestrel::nodes::RuntimeDependencies;
 #[cfg(windows)]
-use fixai::runner::WindowsJobObject;
-use fixai::runner::{get_session_dir, unregister_reboot_task, PhaseJournal};
-use fixai::llm_factory::{
+use kestrel::runner::WindowsJobObject;
+use kestrel::runner::{get_session_dir, unregister_reboot_task, PhaseJournal};
+use kestrel::llm_factory::{
     arun_smoke_test, load_dotenv_if_present, resolve_groq_base_url, resolve_groq_model,
 };
-use fixai::server::FixAIServer;
-use fixai::state::TroubleshooterState;
-use fixai::stats::{
+use kestrel::server::FixAIServer;
+use kestrel::state::TroubleshooterState;
+use kestrel::stats::{
     JsonlFileAlarmSink, StatsConfig, StatsService, TracingAlarmSink, WebhookAlarmSink,
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "fixai", about = "FixAI Rust Diagnostic Engine")]
+#[command(name = "kestrel", about = "Kestrel Rust Diagnostic & Telemetry Engine")]
 struct Cli {
     /// Enable verbose developer logging.
     #[arg(long)]
@@ -110,6 +110,10 @@ struct Cli {
     /// List persisted cross-session episodic agent memories from SQLite.
     #[arg(long = "memory-list")]
     memory_list: bool,
+
+    /// Plan-only mode: run diagnostics, scripts, rollback & 2nd-pass review without executing repairs.
+    #[arg(long = "dry-run")]
+    dry_run: bool,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -153,6 +157,7 @@ async fn run_mock_diagnostic(
     db_path: PathBuf,
     inject_exits: HashMap<usize, i32>,
     resume_thread_id: Option<&str>,
+    dry_run: bool,
 ) -> Result<i32> {
     let db_mgr = DatabaseManager::new(Some(db_path))?;
     let crash_lock = db_mgr.check_crash_lock(resume_thread_id)?;
@@ -192,8 +197,9 @@ async fn run_mock_diagnostic(
     deps.auto_approve_verification = true;
     deps.inject_exits = inject_exits;
     deps.phase_timeout = 10.0;
+    deps.dry_run = dry_run;
 
-    let on_event: fixai::graph::RunnerEventCallback = Arc::new(|ev_type, payload| {
+    let on_event: kestrel::graph::RunnerEventCallback = Arc::new(|ev_type, payload| {
         Box::pin(async move {
             if ev_type == "node_complete" {
                 let node = payload.get("node").and_then(|v| v.as_str()).unwrap_or("");
@@ -278,7 +284,7 @@ async fn main() -> Result<()> {
     }
 
     if cli.langsmith_test {
-        let cfg = match fixai::langsmith::langsmith_config_from_env(true) {
+        let cfg = match kestrel::langsmith::langsmith_config_from_env(true) {
             Ok(Some(c)) => c,
             Ok(None) => {
                 let err = serde_json::json!({
@@ -294,7 +300,7 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         };
-        let tracer = Arc::new(fixai::langsmith::LangSmithTracer::new(cfg)?);
+        let tracer = Arc::new(kestrel::langsmith::LangSmithTracer::new(cfg)?);
         let res = tracer.test_connectivity().await;
         tracer.shutdown().await;
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -317,7 +323,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    fixai::langsmith::init_langsmith_from_env(is_dev);
+    kestrel::langsmith::init_langsmith_from_env(is_dev);
 
     let db_path = cli.db_path.unwrap_or_else(|| {
         if cli.mock_issue.is_some() {
@@ -334,23 +340,25 @@ async fn main() -> Result<()> {
             db_path,
             inject_exits,
             cli.resume_session.as_deref(),
+            cli.dry_run,
         )
         .await?;
-        fixai::langsmith::shutdown_global_tracer().await;
+        kestrel::langsmith::shutdown_global_tracer().await;
         std::process::exit(code);
     }
 
     let db_mgr = DatabaseManager::new(Some(db_path.clone()))?;
     if let Some(ref eval_path) = cli.eval_file {
         let raw = std::fs::read_to_string(eval_path)?;
-        let cases: Vec<fixai::evaluators::EvalCase> = serde_json::from_str(&raw)?;
+        let cases: Vec<kestrel::evaluators::EvalCase> = serde_json::from_str(&raw)?;
         let mut deps = RuntimeDependencies::default();
         deps.mock_mode = true;
         deps.auto_approve_verification = true;
         deps.phase_timeout = 10.0;
-        let summary = fixai::evaluators::run_eval_suite(&cases, &deps).await?;
+        deps.dry_run = cli.dry_run;
+        let summary = kestrel::evaluators::run_eval_suite(&cases, &deps).await?;
         println!("{}", serde_json::to_string_pretty(&summary)?);
-        fixai::langsmith::shutdown_global_tracer().await;
+        kestrel::langsmith::shutdown_global_tracer().await;
         if summary.passed < summary.total {
             std::process::exit(1);
         }
@@ -431,7 +439,7 @@ async fn main() -> Result<()> {
                 )))
                 .await;
         }
-        let cb: fixai::stats::StatsEventCallback = Arc::new(|snap, events| {
+        let cb: kestrel::stats::StatsEventCallback = Arc::new(|snap, events| {
             Box::pin(async move {
                 if let Ok(line) = serde_json::to_string(&snap) {
                     println!("{line}");
@@ -493,7 +501,7 @@ async fn main() -> Result<()> {
 
         server.stop().await;
         accept_handle.abort();
-        fixai::langsmith::shutdown_global_tracer().await;
+        kestrel::langsmith::shutdown_global_tracer().await;
         #[cfg(windows)]
         job.close();
         return Ok(());
@@ -510,6 +518,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!("FixAI Rust backend initialized. Pass --server for WebSocket IPC or --mock-issue for CLI diagnostics.");
+    println!("Kestrel Rust engine initialized. Pass --server for WebSocket IPC or --mock-issue for CLI diagnostics.");
     Ok(())
 }

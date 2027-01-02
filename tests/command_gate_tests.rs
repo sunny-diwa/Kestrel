@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use fixai::command_gate::{
+use kestrel::command_gate::{
     load_command_rules, verify_and_explain_command, ApprovalMode, CommandApprovalDecision,
     CommandApprovalGate, CommandApprovalLogEntry, CommandKind, SecondPassVerdict,
 };
-use fixai::db::DatabaseManager;
-use fixai::guardrails::classify_script_read_only;
-use fixai::llm_factory::ChatClient;
+use kestrel::db::DatabaseManager;
+use kestrel::guardrails::classify_script_read_only;
+use kestrel::llm_factory::ChatClient;
 use tempfile::tempdir;
 
 struct StubChatClient {
@@ -397,7 +397,7 @@ fn test_db_command_approval_log_round_trip() {
 
 #[test]
 fn test_backtick_obfuscation_and_external_exposure_patterns() {
-    use fixai::guardrails::{check_script_guardrails, classify_external_exposure};
+    use kestrel::guardrails::{check_script_guardrails, classify_external_exposure};
 
     assert!(!check_script_guardrails(Some("I`nvoke-E`xpression $payload")).allowed);
     assert!(!check_script_guardrails(Some("For`mat-Vo`lume -DriveLetter C")).allowed);
@@ -504,12 +504,12 @@ async fn test_non_mock_missing_llm_fails_closed_and_exposure_requires_reclose() 
 
 #[test]
 fn test_network_guards_llama_args_curly_quotes_and_open_exposures_db() {
-    use fixai::command_gate::OpenExposureRecord;
-    use fixai::external_llm_manager::validate_outbound_url;
-    use fixai::graph::route_after_code_output;
-    use fixai::llama_manager::LlamaManager;
-    use fixai::runner::escape_ps_single_quoted;
-    use fixai::state::TroubleshooterState;
+    use kestrel::command_gate::OpenExposureRecord;
+    use kestrel::external_llm_manager::validate_outbound_url;
+    use kestrel::graph::route_after_code_output;
+    use kestrel::llama_manager::LlamaManager;
+    use kestrel::runner::escape_ps_single_quoted;
+    use kestrel::state::TroubleshooterState;
     use serde_json::json;
     use std::path::Path;
 

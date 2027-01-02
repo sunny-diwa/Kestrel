@@ -1,16 +1,16 @@
 [package]
-name = "fixai"
+name = "kestrel"
 version = "0.2.0"
 edition = "2021"
-description = "FixAI: High-performance, low-memory autonomous Windows troubleshooting engine written in Rust"
+description = "Kestrel: Lightweight autonomous Windows & Linux troubleshooting and telemetry engine written in Rust"
 license = "MIT"
 
 [lib]
-name = "fixai"
+name = "kestrel"
 path = "src/lib.rs"
 
 [[bin]]
-name = "fixai"
+name = "kestrel"
 path = "src/main.rs"
 
 [dependencies]

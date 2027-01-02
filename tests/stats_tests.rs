@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use fixai::db::DatabaseManager;
-use fixai::stats::{
+use kestrel::db::DatabaseManager;
+use kestrel::stats::{
     default_alarm_rules, AlarmEngine, AlarmOperator, AlarmRule, AlarmSeverity, AlarmState,
     BatteryStats, CpuStats, DiskIoStats, DiskVolumeStats, GpuStats, MemoryStats, MetricKind,
     NetworkTotals, SensorStats, StatsConfig, StatsService, StatsSnapshot,
