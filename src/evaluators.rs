@@ -528,9 +528,9 @@ pub async fn run_eval_suite(
     for case in cases {
         let mut deps = base_deps.clone();
         deps.inject_exits = case.inject_exits.clone();
-        let tid = format!("eval-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
+        let tid = format!("bench-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
         let isolated_dir = if deps.mock_mode && deps.session_base_dir.is_none() {
-            let d = std::env::temp_dir().join(&tid);
+            let d = std::env::temp_dir().join(format!("kestrel-{tid}"));
             let _ = std::fs::create_dir_all(&d);
             deps.session_base_dir = Some(d.clone());
             if deps.program_data_dir.is_none() {
