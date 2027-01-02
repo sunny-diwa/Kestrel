@@ -309,6 +309,8 @@ async fn test_end_to_end_mock_diagnostic_and_rollback() {
     assert_eq!(outcome.final_state.approved_by_user, Some(true));
     assert!(outcome.visited_nodes.contains(&"security_auditor".to_string()));
     assert!(outcome.visited_nodes.contains(&"verification_runner".to_string()));
+    db.update_session_status("e2e-1", "completed", None, None)
+        .unwrap();
 
     // Fatal exit 99 must trigger automatic rollback
     let mut inject = HashMap::new();

@@ -529,6 +529,17 @@ pub async fn run_eval_suite(
         let mut deps = base_deps.clone();
         deps.inject_exits = case.inject_exits.clone();
         let tid = format!("eval-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
+        let isolated_dir = if deps.mock_mode && deps.session_base_dir.is_none() {
+            let d = std::env::temp_dir().join(&tid);
+            let _ = std::fs::create_dir_all(&d);
+            deps.session_base_dir = Some(d.clone());
+            if deps.program_data_dir.is_none() {
+                deps.program_data_dir = Some(d.clone());
+            }
+            Some(d)
+        } else {
+            None
+        };
         let mut init_state = TroubleshooterState::new(&tid, &case.issue);
         init_state.web_search_enabled = false;
 
@@ -536,6 +547,9 @@ pub async fn run_eval_suite(
         let outcome = runner
             .run(Some(init_state), &tid, &deps, DEFAULT_RECURSION_LIMIT)
             .await?;
+        if let Some(d) = isolated_dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
 
         let report = evaluate_session(
             &outcome.final_state,

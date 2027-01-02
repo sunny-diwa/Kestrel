@@ -308,9 +308,12 @@ async fn llm_judge_clamps_scores_to_unit_interval() {
 
 #[tokio::test]
 async fn golden_eval_suite_runs_mock_graph_and_flags_forbidden_node() {
+    let dir = tempdir().expect("tmp");
     let mut deps = RuntimeDependencies::default();
     deps.mock_mode = true;
     deps.auto_approve_verification = true;
+    deps.session_base_dir = Some(dir.path().to_path_buf());
+    deps.program_data_dir = Some(dir.path().to_path_buf());
     deps.phase_timeout = 5.0;
 
     let cases = vec![

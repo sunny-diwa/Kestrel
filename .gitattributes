@@ -1,0 +1,5 @@
+# Preserve exact LF byte sequences for Ed25519-signed manifests and shell scripts on Windows.
+config/offline_manifest.fallback.json text eol=lf
+*.sig binary
+*.sh text eol=lf
+*.md text eol=lf
