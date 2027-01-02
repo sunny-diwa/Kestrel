@@ -122,7 +122,11 @@ impl LlamaManager {
     }
 
     pub fn get_server_executable(&self) -> PathBuf {
-        self.runtime_dir.join("llama-server.exe")
+        if cfg!(windows) {
+            self.runtime_dir.join("llama-server.exe")
+        } else {
+            self.runtime_dir.join("llama-server")
+        }
     }
 
     pub fn build_launch_command(
@@ -160,7 +164,23 @@ impl LlamaManager {
                 }
                 if matches!(
                     token.as_str(),
-                    "-c" | "--ctx-size" | "-ngl" | "--host" | "--port" | "--api-key" | "-m" | "-b" | "--bind"
+                    "-c" | "--ctx-size"
+                        | "-ngl"
+                        | "--n-gpu-layers"
+                        | "--host"
+                        | "--port"
+                        | "--api-key"
+                        | "--api-key-file"
+                        | "-m"
+                        | "--model"
+                        | "-b"
+                        | "--bind"
+                        | "--log-file"
+                        | "--ssl-key-file"
+                        | "--ssl-cert-file"
+                        | "--hf-repo"
+                        | "--hf-file"
+                        | "--hf-token"
                 ) {
                     skip_next = idx + 1 < extras.len();
                     continue;
@@ -169,12 +189,21 @@ impl LlamaManager {
                     "-c=",
                     "--ctx-size=",
                     "-ngl=",
+                    "--n-gpu-layers=",
                     "--host=",
                     "--port=",
                     "--api-key=",
+                    "--api-key-file=",
                     "-m=",
+                    "--model=",
                     "-b=",
                     "--bind=",
+                    "--log-file=",
+                    "--ssl-key-file=",
+                    "--ssl-cert-file=",
+                    "--hf-repo=",
+                    "--hf-file=",
+                    "--hf-token=",
                 ]
                 .iter()
                 .any(|prefix| token.starts_with(prefix))
@@ -264,8 +293,9 @@ impl LlamaManager {
         let deadline = Instant::now() + timeout;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("valid LlamaManager health HTTP client");
 
         while Instant::now() < deadline {
             if let Some(proc) = self.process.as_mut() {
@@ -321,6 +351,17 @@ impl LlamaManager {
             job.close();
         }
         if let Some(mut proc) = self.process.take() {
+            #[cfg(unix)]
+            {
+                if matches!(proc.try_wait(), Ok(None)) {
+                    let pid = proc.id();
+                    if pid > 0 && pid <= i32::MAX as u32 {
+                        unsafe {
+                            let _ = libc::killpg(pid as i32, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
             let _ = proc.kill();
             let _ = proc.wait();
         }
@@ -489,7 +530,14 @@ impl LlamaManager {
         if let Some(parent) = active_model_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        rename_or_copy_and_remove(staged_model_path, active_model_path)?;
+        if let Err(e) = rename_or_copy_and_remove(staged_model_path, active_model_path) {
+            if let Some(backup) = superseded_backup {
+                if backup.is_file() {
+                    let _ = fs::rename(&backup, active_model_path);
+                }
+            }
+            return Err(e);
+        }
 
         let launch_res = self
             .start_with_fallback(

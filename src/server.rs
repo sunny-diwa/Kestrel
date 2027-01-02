@@ -23,8 +23,9 @@ use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -148,6 +149,32 @@ fn validate_offline_path_within_app_data(raw: &Path, label: &str) -> Result<Path
     Ok(resolved)
 }
 
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl Drop for FixAIServer {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.ipc_secret_path);
+    }
+}
+
 pub fn get_default_ipc_secret_path() -> PathBuf {
     get_program_data_dir().join(".ipc_secret")
 }
@@ -203,7 +230,7 @@ pub struct FixAIServer {
     pub shutdown_notify: Arc<Notify>,
     pub shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     seq_counter: Arc<SequenceCounter>,
-    clients: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>>,
+    clients: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
     stats_subscribers: Arc<Mutex<HashSet<u64>>>,
     next_client_id: Arc<AtomicU64>,
     state: Arc<AsyncMutex<ServerMutableState>>,
@@ -304,8 +331,21 @@ impl FixAIServer {
             "port": port,
             "token": self.token,
         }))?;
-        let tmp = self.ipc_secret_path.with_extension("tmp");
-        fs::write(&tmp, payload)?;
+        let suffix = &Uuid::new_v4().simple().to_string()[..8];
+        let tmp = self.ipc_secret_path.with_extension(format!("tmp-{suffix}"));
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.flush()?;
+        }
         restrict_administrators_acl(&tmp, false);
         fs::rename(&tmp, &self.ipc_secret_path)?;
         restrict_administrators_acl(&self.ipc_secret_path, false);
@@ -318,7 +358,7 @@ impl FixAIServer {
 
     fn send_envelope_raw(
         seq_counter: &SequenceCounter,
-        clients: &Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
+        clients: &Mutex<HashMap<u64, mpsc::Sender<String>>>,
         event_type: &str,
         payload: Value,
         request_id: Option<String>,
@@ -333,15 +373,18 @@ impl FixAIServer {
         let Ok(raw) = serde_json::to_string(&env) else {
             return;
         };
-        let mut guard = clients.lock().expect("clients mutex poisoned");
+        let mut guard = match clients.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
         if let Some(cid) = target_client {
             if let Some(tx) = guard.get(&cid) {
-                if tx.send(raw).is_err() {
+                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(raw) {
                     guard.remove(&cid);
                 }
             }
         } else {
-            guard.retain(|_, tx| tx.send(raw.clone()).is_ok());
+            guard.retain(|_, tx| !matches!(tx.try_send(raw.clone()), Err(mpsc::error::TrySendError::Closed(_))));
         }
     }
 
@@ -564,7 +607,11 @@ impl FixAIServer {
                                     let _ = s.handle_connection(stream).await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                tracing::warn!("WebSocket listener accept error (retrying): {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -605,59 +652,106 @@ impl FixAIServer {
     }
 
     async fn handle_connection(self: Arc<Self>, stream: TcpStream) -> Result<()> {
+        const MAX_WS_CLIENTS: usize = 32;
+        {
+            let count = self.clients.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if count >= MAX_WS_CLIENTS {
+                anyhow::bail!("Maximum concurrent WebSocket clients ({MAX_WS_CLIENTS}) reached.");
+            }
+        }
         let expected_token = self.token.clone();
         let expected_auth = format!("Bearer {expected_token}");
-        let ws_stream = accept_hdr_async(stream, move |req: &Request, resp: Response| {
-            let auth_header = req
-                .headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim();
-            let header_valid: bool = auth_header.as_bytes().ct_eq(expected_auth.as_bytes()).into();
-            let query_token = req
-                .uri()
-                .query()
-                .and_then(|q| {
-                    q.split('&')
-                        .find_map(|pair| pair.strip_prefix("token="))
-                })
-                .unwrap_or("");
-            let query_valid: bool = query_token.as_bytes().ct_eq(expected_token.as_bytes()).into();
-            let origin = req
-                .headers()
-                .get("origin")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let origin_allowed = origin.is_empty()
-                || origin == "null"
-                || origin.starts_with("file://")
-                || origin.starts_with("app://")
-                || origin.starts_with("http://127.0.0.1")
-                || origin.starts_with("https://127.0.0.1")
-                || origin.starts_with("http://localhost")
-                || origin.starts_with("https://localhost")
-                || origin.starts_with("http://[::1]")
-                || origin.starts_with("https://[::1]");
-            if !origin_allowed {
-                let mut err: ErrorResponse = ErrorResponse::new(Some("Forbidden Origin\n".to_string()));
-                *err.status_mut() = StatusCode::FORBIDDEN;
-                return Err(err);
-            }
-            if !(header_valid || query_valid) {
-                let mut err: ErrorResponse = ErrorResponse::new(Some("Unauthorized\n".to_string()));
-                *err.status_mut() = StatusCode::UNAUTHORIZED;
-                return Err(err);
-            }
-            Ok(resp)
-        })
+        let enforce_loopback_host = is_loopback_host(&self.host);
+        let ws_cfg = WebSocketConfig {
+            max_message_size: Some(4 * 1024 * 1024),
+            max_frame_size: Some(1 * 1024 * 1024),
+            ..Default::default()
+        };
+        let ws_stream = accept_hdr_async_with_config(
+            stream,
+            move |req: &Request, resp: Response| {
+                // DNS rebinding defense: require loopback Host when bound to loopback.
+                if enforce_loopback_host {
+                    let host_hdr = req
+                        .headers()
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim();
+                    let host_ok = if host_hdr.is_empty() {
+                        false
+                    } else {
+                        format!("http://{host_hdr}")
+                            .parse::<http::Uri>()
+                            .ok()
+                            .and_then(|u| u.host().map(is_loopback_host))
+                            .unwrap_or(false)
+                    };
+                    if !host_ok {
+                        let mut err: ErrorResponse =
+                            ErrorResponse::new(Some("Forbidden Host\n".to_string()));
+                        *err.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(err);
+                    }
+                }
+
+                // Exact Origin URI verification (blocks http://localhost.attacker.example & null).
+                if let Some(raw_origin) = req.headers().get("origin") {
+                    let origin = raw_origin.to_str().unwrap_or("").trim();
+                    let origin_lower = origin.to_lowercase();
+                    let origin_allowed = if origin_lower.starts_with("file://")
+                        || origin_lower.starts_with("app://")
+                    {
+                        true
+                    } else if let Ok(uri) = origin.parse::<http::Uri>() {
+                        let scheme_ok = matches!(uri.scheme_str(), Some("http") | Some("https"));
+                        let host_ok = uri.host().map(is_loopback_host).unwrap_or(false);
+                        scheme_ok && host_ok
+                    } else {
+                        false
+                    };
+                    if !origin_allowed {
+                        let mut err: ErrorResponse =
+                            ErrorResponse::new(Some("Forbidden Origin\n".to_string()));
+                        *err.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(err);
+                    }
+                }
+
+                let auth_header = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim();
+                let header_valid: bool =
+                    auth_header.as_bytes().ct_eq(expected_auth.as_bytes()).into();
+                let query_token = req
+                    .uri()
+                    .query()
+                    .and_then(|q| {
+                        q.split('&')
+                            .find_map(|pair| pair.strip_prefix("token="))
+                    })
+                    .map(percent_decode_query_value)
+                    .unwrap_or_default();
+                let query_valid: bool =
+                    query_token.as_bytes().ct_eq(expected_token.as_bytes()).into();
+                if !(header_valid || query_valid) {
+                    let mut err: ErrorResponse =
+                        ErrorResponse::new(Some("Unauthorized\n".to_string()));
+                    *err.status_mut() = StatusCode::UNAUTHORIZED;
+                    return Err(err);
+                }
+                Ok(resp)
+            },
+            Some(ws_cfg),
+        )
         .await?;
 
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let (mut ws_write, mut ws_read) = ws_stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(256);
 
         {
             let mut guard = self.clients.lock().expect("clients mutex poisoned");

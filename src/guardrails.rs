@@ -12,30 +12,33 @@ use thiserror::Error;
 pub const BANNED_PATTERNS: &[&str] = &[
     r"(?i)\bformat-volume\b",
     r"(?i)\bdiskpart\b",
-    r"(?i)\b(rmdir|rd)\s+.*c:[/\\].*(/s|/q)\b",
-    r"(?i)\b(rmdir|rd)\s+.*(/s|/q).*c:[/\\]",
-    r"(?i)\b(remove-item|rm|ri)\b.*c:[/\\].*-recurse\b",
-    r"(?i)\b(remove-item|rm|ri)\b.*-recurse.*c:[/\\]",
+    r"(?is)\b(rmdir|rd)\s+.*([a-z]:|\$env:systemdrive)[/\\].*(/s|/q)\b",
+    r"(?is)\b(rmdir|rd)\s+.*(/s|/q).*([a-z]:|\$env:systemdrive)[/\\]",
+    r"(?is)\b(del|erase)\s+.*(/s|/q).*([a-z]:|\$env:systemdrive)[/\\]",
+    r"(?is)\b(remove-item|rm|ri)\b.*([a-z]:|\$env:systemdrive)[/\\].*-r(ec(urse)?)?\b",
+    r"(?is)\b(remove-item|rm|ri)\b.*-r(ec(urse)?)?.*([a-z]:|\$env:systemdrive)[/\\]",
     r"(?i)\bclear-disk\b",
     r"(?i)(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[A-Za-z0-9+/=]{8,}",
     r"(?i)\b(invoke-expression|iex)\b",
-    r#"(?i)\breg\s+delete\s+["']?hklm\\(system|software|sam|security)\b"#,
-    r"(?i)\bbcdedit\b.*(/delete|/set)\b",
-    r"(?i)\bvssadmin\s+delete\s+shadows\b",
+    r"(?i)\[scriptblock\]::create\b",
+    r#"(?i)\breg(\.exe)?\s+delete\s+["']?(hklm|hkey_local_machine):?\\(system|software|sam|security)\b"#,
+    r"(?is)\bbcdedit(\.exe)?\b.*(/delete(value)?|/set)\b",
+    r"(?i)\bvssadmin(\.exe)?\s+delete\s+shadows\b",
 ];
 
 /// Catastrophic Linux/POSIX command patterns that are always blocked unconditionally.
 pub const LINUX_BANNED_PATTERNS: &[&str] = &[
-    r"(?i)\brm\s+(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive\s+--force|--force\s+--recursive|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*)\s+(--no-preserve-root\s+)?(/\*?|/(bin|boot|dev|etc|lib|lib64|proc|root|sbin|sys|usr|var)(/\*?)?)(\s|$|;|&|\|)",
+    r"(?i)\brm\s+(--no-preserve-root\s+)?(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive\s+--force|--force\s+--recursive|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*)\s+(--\s+)?(--no-preserve-root\s+)?(/\*?|/(bin|boot|dev|etc|lib|lib64|proc|root|sbin|sys|usr|var)(/\*?)?)(\s|$|;|&|\|)",
     r"(?i)\bmkfs(\.[a-z0-9]+)?\b",
-    r"(?i)\bdd\b.*\bof=/dev/(sd|nvme|vd|hd|xvd|mmcblk)",
+    r"(?is)\bdd\b.*\bof=['\x22]?/dev/(sd|nvme|vd|hd|xvd|mmcblk|mapper/|disk/|loop)",
     r"(?i)\bwipefs\b",
-    r"(?i)\bshred\b.*\s+/dev/",
-    r"(?i)\bchmod\b.*(-R|--recursive).*777\s+/(\s|$|;|&|\|)",
-    r"(?i)\bchown\b.*(-R|--recursive).*\s+/(\s|$|;|&|\|)",
+    r"(?is)\bshred\b.*\s+/dev/",
+    r"(?is)\bchmod\b.*(-R|--recursive).*777\s+/\*?(\s|$|;|&|\|)",
+    r"(?is)\bchown\b.*(-R|--recursive).*\s+/\*?(\s|$|;|&|\|)",
     r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
-    r"(?i)\b(curl|wget)\b.*\|\s*(sudo\s+)?(ba|z|da|a)?sh\b",
-    r"(?i)\bbase64\b.*(-d|--decode).*\|.*\b(ba|z|da|a)?sh\b",
+    r"(?is)\b(curl|wget)\b.*\|\s*(sudo\s+)?(busybox\s+)?(ba|z|da|a|k)?(sh|fish)\b",
+    r"(?is)\b(curl|wget)\b.*\|\s*(sudo\s+)?(python[23]?(\.\d+)?|perl|ruby|node)\b",
+    r"(?is)\bbase64\b.*(-d|--decode).*\|.*\b(busybox\s+)?(ba|z|da|a|k)?(sh|fish)\b",
     r"(?i)\beval\b",
 ];
 
@@ -56,25 +59,27 @@ pub const WRITE_MUTATION_PATTERNS: &[&str] = &[
     r"(?i)\[(?:system\.)?io\.(file|directory|path)\]::(write|append|delete|create|move|copy)",
     r"(?i)\[(?:microsoft\.win32\.registry|environment|scriptblock|activator|system\.convert)\]::(setvalue|setenvironmentvariable|create|createinstance|frombase64string)",
     r"(?i)\.(delete|create|setvalue|put|invoke|kill|terminate|start|stop)\s*\(",
-    r"(?m)(?:^|[;&|]\s*)&\s+",
+    r"(?m)(?:^|[;&|]\s*)&\s*\S",
 ];
 
 /// Conservative Linux/POSIX write, privilege, package, service, network, or exec patterns.
 pub const LINUX_WRITE_MUTATION_PATTERNS: &[&str] = &[
-    r"(?i)\b(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|chgrp|ln|dd|tee|truncate|install|unlink|chattr|setfacl|shred|rsync|scp|sftp|tar\s+.*-[a-z]*x|unzip|sed\s+-i|patch)\b",
-    r"(?i)\b(apt|apt-get)\s+(install|remove|purge|autoremove|upgrade|dist-upgrade|full-upgrade|update|fix-broken)\b",
-    r"(?i)\b(dnf|yum|zypper)\s+(install|remove|erase|update|upgrade|reinstall|downgrade)\b",
+    r"(?i)\b(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|chgrp|ln|dd|tee|truncate|install|unlink|chattr|setfacl|shred|rsync|scp|sftp|tar\s+.*(-[a-z]*x|--extract|[a-z]*x[a-z]*f)|unzip|sed\s+(-[a-z]*i|--in-place)|perl\s+-[a-z]*i|patch|xargs)\b",
+    r"(?i)\bfind\b.*\s-(delete|exec|execdir|ok)\b",
+    r"(?i)\b(apt|apt-get)\s+(?:-[a-zA-Z0-9-]+\s+)*(install|remove|purge|autoremove|upgrade|dist-upgrade|full-upgrade|update|fix-broken)\b",
+    r"(?i)\b(dnf|yum|zypper)\s+(?:-[a-zA-Z0-9-]+\s+)*(install|remove|erase|update|upgrade|reinstall|downgrade)\b",
     r"(?i)\bpacman\s+(-[SRU]|--sync|--remove)\b",
     r"(?i)\bapk\s+(add|del|upgrade)\b",
     r"(?i)\b(snap|flatpak)\s+(install|remove|uninstall|update|refresh)\b",
     r"(?i)\bdpkg\s+(-[irP]|--install|--remove|--purge|--configure)\b",
     r"(?i)\brpm\s+(-[iUe]|--install|--upgrade|--erase)\b",
     r"(?i)\b(pip|pip3|npm|cargo)\s+(install|uninstall)\b",
-    r"(?i)\bsystemctl\s+(start|stop|restart|reload|try-restart|enable|disable|mask|unmask|daemon-reload|edit|set-property|isolate|reboot|poweroff|halt|suspend|hibernate|kexec|reset-failed)\b",
+    r"(?i)\bsystemctl\s+(?:-[a-zA-Z0-9-]+\s+)*(start|stop|restart|reload|try-restart|enable|disable|mask|unmask|daemon-reload|edit|set-property|isolate|reboot|poweroff|halt|suspend|hibernate|kexec|reset-failed)\b",
     r"(?i)\bservice\s+[A-Za-z0-9_.@-]+\s+(start|stop|restart|reload|force-reload)\b",
     r"(?i)\b(sysctl\s+(-w|--write)|ip\s+(link|addr|address|route|neigh|rule)\s+(add|del|delete|set|change|replace|flush)|nmcli\s+.*\b(mod|modify|up|down|add|delete)\b)",
-    r"(?i)\b(ufw|iptables|ip6tables|nft|firewall-cmd|modprobe|rmmod|insmod|mount|umount|swapon|swapoff|losetup|mkswap|useradd|usermod|userdel|groupadd|groupmod|groupdel|passwd|chpasswd|visudo|crontab|at|reboot|poweroff|halt|shutdown|kill|killall|pkill|sudo|su|pkexec|chroot|nsenter|wsl)\b",
-    r"(?i)\b(bash|sh|dash|zsh|fish|python|python2|python3|perl|ruby|node)\b",
+    r"(?i)\b(ufw|iptables|ip6tables|nft|firewall-cmd|modprobe|rmmod|insmod|mount|umount|swapon|swapoff|losetup|mkswap|useradd|usermod|userdel|groupadd|groupmod|groupdel|passwd|chpasswd|visudo|crontab|reboot|poweroff|halt|shutdown|kill|killall|pkill|sudo|su|pkexec|chroot|nsenter|wsl)\b",
+    r"(?i)\bat\s+(?:-[a-z]|now|\d|teatime|noon|midnight|tomorrow)\b",
+    r"(?i)\b(bash|sh|dash|zsh|ksh|fish|python|python2|python3|perl|ruby|node)\b",
 ];
 
 /// External-exposure / port-opening / firewall-weakening / defense-disabling patterns.
@@ -99,19 +104,19 @@ pub const EXTERNAL_EXPOSURE_PATTERNS: &[&str] = &[
     r"(?i)\b(set-mppreference\b.*-disablerealtimemonitoring\s+\$?true|add-mppreference\b.*-exclusion(path|process|extension))\b",
     r"(?i)\bset-executionpolicy\b.*\b(unrestricted|bypass)\b",
     // Linux firewall disabling, inbound allow rules, NAT/DNAT, remote access services
-    r"(?i)\bufw\s+(disable|default\s+allow|allow)\b",
+    r"(?i)\bufw\s+(?:--force\s+)?(disable|default\s+allow|allow)\b",
     r"(?i)\biptables\b.*(-P\s+INPUT\s+ACCEPT|-F\b|--flush\b|-j\s+ACCEPT|-j\s+DNAT|-j\s+REDIRECT)",
     r"(?i)\bip6tables\b.*(-P\s+INPUT\s+ACCEPT|-F\b|--flush\b|-j\s+ACCEPT|-j\s+DNAT|-j\s+REDIRECT)",
     r"(?i)\bnft\b.*(flush\s+ruleset|policy\s+accept|\baccept\b)",
     r"(?i)\bfirewall-cmd\b.*(--add-port|--add-service|--add-forward-port|--set-default-zone=trusted|--add-masquerade)",
-    r"(?i)\bsystemctl\s+(stop|disable|mask)\s+(ufw|firewalld|nftables|apparmor)\b",
-    r"(?i)\bsystemctl\s+(start|enable|restart)\s+(ssh|sshd|xrdp|smbd|nmbd|nfs-server|nfs-kernel-server|vsftpd|telnet|telnetd|vncserver|x11vnc)\b",
+    r"(?i)\bsystemctl\s+(?:-[a-zA-Z0-9-]+\s+)*(stop|disable|mask)\s+(?:--now\s+)?(ufw|firewalld|nftables|apparmor)\b",
+    r"(?i)\bsystemctl\s+(?:-[a-zA-Z0-9-]+\s+)*(start|enable|restart)\s+(?:--now\s+)?(ssh|sshd|xrdp|smbd|nmbd|nfs-server|nfs-kernel-server|vsftpd|telnet|telnetd|vncserver|x11vnc)\b",
     r"(?i)\b(permitrootlogin\s+yes|passwordauthentication\s+yes|gatewayports\s+yes|allowtcpforwarding\s+yes)\b",
-    // Ad-hoc listeners, tunnels, Docker host/privileged/0.0.0.0, MAC disabling, forwarding, SSH auth
-    r"(?i)\b(python[23]?\s+-m\s+http\.server|php\s+-S\s+0\.0\.0\.0|busybox\s+httpd|(?:nc|ncat|netcat)\b.*\s-[a-z]*l|socat\b.*tcp-?listen)\b",
-    r"(?i)\b(ssh\b.*\s-[RLD]\s|ngrok\b|cloudflared\b|tailscale\s+funnel|frpc\b|chisel\b)",
-    r"(?i)\bdocker\s+run\b.*(--network\s+host|--net=host|--privileged|-p\s+0\.0\.0\.0:)",
-    r"(?i)\b(setenforce\s+0|aa-disable|sysctl\s+(-w\s+)?net\.ipv4\.(ip_forward|conf\.[^=]+\.route_localnet)\s*=\s*1)\b",
+    // Ad-hoc listeners, tunnels, Docker/Podman host/privileged/publish, MAC disabling, forwarding, SSH auth
+    r"(?i)\b(python[23]?(\.\d+)?\s+(?:-[a-zA-Z]+\s+)*-m\s+http\.server|php\s+-S\s+0\.0\.0\.0|busybox\s+httpd|(?:nc|ncat|netcat)\b.*\s(-[a-z]*l|--listen)|socat\b.*tcp-?listen)\b",
+    r"(?i)\b(ssh\b.*\s-[a-zA-Z]*[RLD]|ngrok\b|cloudflared\b|tailscale\s+funnel|frpc\b|chisel\b)",
+    r"(?is)\b(docker|podman)\s+run\b.*(--network\s+host|--net=host|--privileged|(-p|--publish)\s+\S*:?\d+:\d+)",
+    r"(?i)\b(setenforce\s+0|aa-disable|sysctl\s+(-w\s+)?net\.ipv4\.(ip_forward|conf\.[^=]+\.route_localnet)\s*=\s*1|/proc/sys/net/ipv4/ip_forward)\b",
     r"(?i)(authorized_keys|/etc/hosts\.allow|\bNOPASSWD\b)",
 ];
 
@@ -155,7 +160,7 @@ fn compiled() -> &'static CompiledGuardrails {
             .collect();
 
         let backtick_obf_re =
-            Regex::new(r"[A-Za-z]`[A-Za-z-]").expect("valid backtick obfuscation regex");
+            Regex::new(r"[A-Za-z0-9_/-]`[A-Za-z0-9_/-]").expect("valid backtick obfuscation regex");
 
         CompiledGuardrails {
             banned_patterns,
@@ -200,20 +205,15 @@ pub struct ExternalExposureCheck {
     pub reasons: Vec<String>,
 }
 
-/// Detect commands that open network ports, disable firewalls/defenses, or enable remote access.
-pub fn classify_external_exposure(script: &str) -> ExternalExposureCheck {
-    if script.trim().is_empty() {
-        return ExternalExposureCheck::default();
-    }
-    let normalized = normalize_for_guardrail_scan(script);
+fn classify_exposure_with(script: &str, normalized: &str) -> ExternalExposureCheck {
     let guard = compiled();
-    let matches = guard.exposure_set.matches(&normalized);
+    let matches = guard.exposure_set.matches(normalized);
     let raw_matches = guard.exposure_set.matches(script);
     let mut reasons = Vec::new();
     for idx in 0..EXTERNAL_EXPOSURE_PATTERNS.len() {
         if matches.matched(idx) || raw_matches.matched(idx) {
             let snippet = guard.exposure_regexes[idx]
-                .find(&normalized)
+                .find(normalized)
                 .or_else(|| guard.exposure_regexes[idx].find(script))
                 .map(|m| m.as_str().trim())
                 .unwrap_or("");
@@ -224,6 +224,15 @@ pub fn classify_external_exposure(script: &str) -> ExternalExposureCheck {
         opens_external_surface: !reasons.is_empty(),
         reasons,
     }
+}
+
+/// Detect commands that open network ports, disable firewalls/defenses, or enable remote access.
+pub fn classify_external_exposure(script: &str) -> ExternalExposureCheck {
+    if script.trim().is_empty() {
+        return ExternalExposureCheck::default();
+    }
+    let normalized = normalize_for_guardrail_scan(script);
+    classify_exposure_with(script, &normalized)
 }
 
 /// Result of conservative static read-only vs. write/mutation analysis.
@@ -247,7 +256,8 @@ pub fn classify_script_read_only(script: &str) -> StaticReadOnlyCheck {
         };
     }
 
-    let banned = check_script_guardrails(Some(script));
+    let normalized = normalize_for_guardrail_scan(script);
+    let banned = check_guardrails_with(script, &normalized);
     if !banned.allowed {
         return StaticReadOnlyCheck {
             is_read_only: false,
@@ -256,14 +266,13 @@ pub fn classify_script_read_only(script: &str) -> StaticReadOnlyCheck {
     }
 
     let guard = compiled();
-    let normalized = normalize_for_guardrail_scan(script);
     let mut write_reasons = Vec::new();
 
     if guard.backtick_obf_re.is_match(script) {
         write_reasons.push("Detected inline backtick obfuscation pattern".to_string());
     }
 
-    let exposure = classify_external_exposure(script);
+    let exposure = classify_exposure_with(script, &normalized);
     if exposure.opens_external_surface {
         write_reasons.extend(exposure.reasons);
     }
@@ -302,7 +311,43 @@ pub struct GuardrailResult {
     pub matched_patterns: Vec<String>,
 }
 
-/// Scan a PowerShell script against `BANNED_PATTERNS` in a single DFA pass.
+fn check_guardrails_with(text: &str, normalized: &str) -> GuardrailResult {
+    let guard = compiled();
+    let norm_matches = guard.set.matches(normalized);
+    let raw_matches = guard.set.matches(text);
+    if !norm_matches.matched_any() && !raw_matches.matched_any() {
+        return GuardrailResult {
+            allowed: true,
+            violations: Vec::new(),
+            matched_patterns: Vec::new(),
+        };
+    }
+
+    let mut violations = Vec::new();
+    let mut matched_patterns = Vec::new();
+    for idx in 0..guard.banned_patterns.len() {
+        if norm_matches.matched(idx) || raw_matches.matched(idx) {
+            let pattern_str = guard.banned_patterns[idx];
+            matched_patterns.push(pattern_str.to_string());
+            let snippet = guard.regexes[idx]
+                .find(normalized)
+                .or_else(|| guard.regexes[idx].find(text))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            violations.push(format!(
+                "Matched banned pattern `{pattern_str}` on `{snippet}`"
+            ));
+        }
+    }
+
+    GuardrailResult {
+        allowed: false,
+        violations,
+        matched_patterns,
+    }
+}
+
+/// Scan a PowerShell or Linux bash script against banned patterns in raw and normalized forms.
 pub fn check_script_guardrails(script: Option<&str>) -> GuardrailResult {
     let text = match script {
         Some(s) if !s.trim().is_empty() => s,
@@ -316,35 +361,7 @@ pub fn check_script_guardrails(script: Option<&str>) -> GuardrailResult {
     };
 
     let normalized = normalize_for_guardrail_scan(text);
-    let guard = compiled();
-    let matches = guard.set.matches(&normalized);
-    if !matches.matched_any() {
-        return GuardrailResult {
-            allowed: true,
-            violations: Vec::new(),
-            matched_patterns: Vec::new(),
-        };
-    }
-
-    let mut violations = Vec::new();
-    let mut matched_patterns = Vec::new();
-    for idx in matches.into_iter() {
-        let pattern_str = guard.banned_patterns[idx];
-        matched_patterns.push(pattern_str.to_string());
-        let snippet = guard.regexes[idx]
-            .find(&normalized)
-            .map(|m| m.as_str().trim())
-            .unwrap_or("");
-        violations.push(format!(
-            "Matched banned pattern `{pattern_str}` on `{snippet}`"
-        ));
-    }
-
-    GuardrailResult {
-        allowed: false,
-        violations,
-        matched_patterns,
-    }
+    check_guardrails_with(text, &normalized)
 }
 
 /// Return a list of guardrail violation descriptions (empty if safe).

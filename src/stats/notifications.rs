@@ -85,8 +85,9 @@ impl WebhookAlarmSink {
     pub fn new(url: String, timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("valid WebhookAlarmSink HTTP client");
         Self { url, client }
     }
 }
@@ -97,13 +98,22 @@ impl AlarmSink for WebhookAlarmSink {
         if self.url.trim().is_empty() {
             return;
         }
-        let validated = match crate::external_llm_manager::validate_outbound_url(&self.url, true) {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!("Refusing insecure stats alarm webhook URL: {e}");
-                return;
-            }
-        };
+        let allow_loopback =
+            std::env::var("KESTREL_ALLOW_LOOPBACK_WEBHOOK").as_deref() == Ok("1");
+        let validated =
+            match crate::external_llm_manager::validate_outbound_url(&self.url, allow_loopback) {
+                Ok(u) => u,
+                Err(e) => {
+                    tracing::warn!("Refusing insecure stats alarm webhook URL: {e}");
+                    return;
+                }
+            };
+        if let Err(e) =
+            crate::external_llm_manager::validate_outbound_host_ips(&validated, allow_loopback)
+        {
+            tracing::warn!("Refusing webhook URL due to resolved IP check: {e}");
+            return;
+        }
         let body = json!({
             "source": "fixai-stats",
             "rule_id": event.rule_id,

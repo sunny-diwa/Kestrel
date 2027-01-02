@@ -99,7 +99,7 @@ fn test_approval_mode_parsing() {
     );
     assert_eq!(
         ApprovalMode::parse("unknown-value"),
-        ApprovalMode::ReadAutoWriteApproval
+        ApprovalMode::AskEveryCommand
     );
     assert_eq!(ApprovalMode::ReadAutoWriteApproval.as_str(), "read_auto_write_approval");
     assert_eq!(ApprovalMode::AskEveryCommand.as_str(), "ask_every_command");

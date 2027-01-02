@@ -329,7 +329,10 @@ impl HttpChatClient {
         temperature: f64,
     ) -> Result<Self> {
         let mode = execution_mode.trim().to_lowercase();
+        let require_https = mode == "cloud";
         let http = reqwest::Client::builder()
+            .https_only(require_https)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()?;
 
@@ -375,10 +378,17 @@ impl HttpChatClient {
             }
             "external_local" => {
                 let normalized = normalize_base_url(base_url)?;
+                let is_loopback = normalized
+                    .parse::<http::Uri>()
+                    .ok()
+                    .and_then(|u| u.host().map(crate::external_llm_manager::is_loopback_host))
+                    .unwrap_or(false);
                 let resolved_key = if !api_key.trim().is_empty() {
                     api_key.trim().to_string()
-                } else {
+                } else if is_loopback {
                     get_api_key("external_local").unwrap_or_else(|| "local_proxy".to_string())
+                } else {
+                    "local_proxy".to_string()
                 };
                 Ok(Self {
                     kind: ProviderKind::OpenAICompatible {
@@ -745,10 +755,11 @@ impl HttpChatClient {
                     system_prompt.len() + user_prompt.len(),
                     0,
                 );
+                let safe_err = sanitize_error_message(&e.to_string(), &self.api_key);
                 if let Some(run) = run_handle {
-                    run.finish_err(&sanitize_error_message(&e.to_string(), &self.api_key), None);
+                    run.finish_err(&safe_err, None);
                 }
-                Err(e)
+                Err(anyhow::anyhow!("{safe_err}"))
             }
         }
     }
@@ -887,7 +898,7 @@ pub async fn arun_smoke_test(
             ok: false,
             latency_ms: round2(started.elapsed().as_secs_f64() * 1000.0),
             response_preview: String::new(),
-            error: Some(sanitize_error_message(&e.to_string(), api_key)),
+            error: Some(sanitize_error_message(&e.to_string(), &client.api_key)),
         },
         Err(_) => SmokeTestResult {
             ok: false,
@@ -896,6 +907,20 @@ pub async fn arun_smoke_test(
             error: Some(format!("Smoke test timed out after {effective_timeout}s")),
         },
     }
+}
+
+fn shared_tavily_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("initialized shared tavily client"))
 }
 
 /// Validate a Tavily API key with a minimal live search request.
@@ -911,10 +936,7 @@ pub async fn arun_tavily_smoke_test(tavily_key: &str, timeout_secs: u64) -> Smok
         };
     }
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-    {
+    let client = match shared_tavily_client() {
         Ok(c) => c,
         Err(e) => {
             return SmokeTestResult {
@@ -935,6 +957,7 @@ pub async fn arun_tavily_smoke_test(tavily_key: &str, timeout_secs: u64) -> Smok
 
     match client
         .post("https://api.tavily.com/search")
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
         .json(&body)
         .send()
         .await
@@ -970,16 +993,13 @@ pub async fn tavily_search(query: &str, api_key: &str, max_results: u32) -> Resu
         vec!["kestrel".to_string(), "search".to_string()],
         json!({"provider": "tavily"}),
     );
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
+    let client = match shared_tavily_client() {
         Ok(c) => c,
         Err(e) => {
             if let Some(run) = run_handle {
                 run.finish_err(&sanitize_error_message(&e.to_string(), api_key), None);
             }
-            return Err(e.into());
+            return Err(e);
         }
     };
     let resp = match client
