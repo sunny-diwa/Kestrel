@@ -5,7 +5,9 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(any(windows, target_os = "linux"))]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,8 +62,23 @@ const SENSITIVE_ENV_EXACT: &[&str] = &[
     "MISTRAL_API_KEY",
 ];
 
-const SENSITIVE_ENV_PREFIXES: &[&str] = &["LANGCHAIN_", "LANGSMITH_"];
-const SENSITIVE_ENV_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD"];
+const SENSITIVE_ENV_PREFIXES: &[&str] = &["LANGCHAIN_", "LANGSMITH_", "AWS_"];
+const SENSITIVE_ENV_SUBSTRINGS: &[&str] = &[
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "PGPASSFILE",
+    "KUBECONFIG",
+    "SSH_AUTH_SOCK",
+    "DOCKER_AUTH_CONFIG",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+];
 
 fn transient_lock_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -83,12 +100,29 @@ fn secret_redaction_rules() -> &'static Vec<(Regex, &'static str)> {
             (Regex::new(r"gsk_[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"nvapi-[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"lsv2_[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"gh[pousr]_[A-Za-z0-9_]{20,}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(), "[REDACTED]"),
+            (Regex::new(r"hf_[A-Za-z0-9]{20,}").unwrap(), "[REDACTED]"),
             (
-                Regex::new(r#"(?i)(x-goog-api-key['":\s=]+)[A-Za-z0-9._-]{8,}"#).unwrap(),
+                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+            (
+                Regex::new(r#"(?i)(x-goog-api-key['":\s=]+)[A-Za-z0-9._/+=-]{8,}"#).unwrap(),
                 "${1}[REDACTED]",
             ),
             (
-                Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._-]{8,}").unwrap(),
+                Regex::new(r"(?i)((?:Bearer|Basic)\s+)[A-Za-z0-9._/+=-]{8,}").unwrap(),
+                "${1}[REDACTED]",
+            ),
+            (
+                Regex::new(r"(?i)([?&](?:api_?key|access_?token|token|key)=)[^&\s'\x22]+").unwrap(),
+                "${1}[REDACTED]",
+            ),
+            (
+                Regex::new(r#"(?i)\b((?:password|passwd|client_secret|api_key|secret|token)\s*[:=]\s*['"]?)[^\s'"&;,]{6,}"#).unwrap(),
                 "${1}[REDACTED]",
             ),
         ]
@@ -312,7 +346,7 @@ impl WindowsJobObject {
     }
 
     pub fn assign_pid(&mut self, pid: u32) -> bool {
-        if pid == 0 {
+        if pid == 0 || pid > i32::MAX as u32 {
             return false;
         }
         let target = pid as libc::pid_t;
@@ -327,6 +361,11 @@ impl WindowsJobObject {
         self.pgid = Some(target);
         self.assigned = true;
         true
+    }
+
+    pub fn clear_reaped(&mut self) {
+        self.pgid = None;
+        self.assigned = false;
     }
 
     pub fn terminate(&mut self, _exit_code: u32) -> bool {
@@ -405,6 +444,19 @@ pub fn get_session_dir(thread_id: &str, base_dir: Option<&Path>) -> PathBuf {
         if cleaned.is_empty() {
             cleaned = "invalid-session".to_string();
         }
+        if cleaned.len() > 64 {
+            cleaned.truncate(64);
+        }
+        let upper = cleaned.to_ascii_uppercase();
+        let stem = upper.split('.').next().unwrap_or(&upper);
+        if matches!(
+            stem,
+            "CON" | "PRN" | "AUX" | "NUL"
+                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        ) {
+            cleaned = format!("sess-{cleaned}");
+        }
         cleaned
     };
     root.join("sessions").join(safe_id)
@@ -431,13 +483,28 @@ impl PhaseJournal {
 
     pub fn write_phase(&self, phase: usize, status: &str) -> Result<()> {
         fs::create_dir_all(&self.session_dir)?;
+        restrict_administrators_acl(&self.session_dir, true);
         let payload = serde_json::to_string(&json!({
             "phase": phase,
             "status": status
         }))?;
-        let tmp = self.phase_file.with_extension("tmp");
-        fs::write(&tmp, payload)?;
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let tmp = self.phase_file.with_extension(format!("tmp-{suffix}"));
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.flush()?;
+        }
+        restrict_administrators_acl(&tmp, false);
         fs::rename(&tmp, &self.phase_file)?;
+        restrict_administrators_acl(&self.phase_file, false);
         Ok(())
     }
 
@@ -454,6 +521,12 @@ impl PhaseJournal {
 
     pub fn append_log(&self, header: &str, stdout: &str, stderr: &str) -> Result<()> {
         fs::create_dir_all(&self.session_dir)?;
+        restrict_administrators_acl(&self.session_dir, true);
+        if let Ok(meta) = fs::symlink_metadata(&self.log_file) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("Refusing to append to symlinked log file.");
+            }
+        }
         let clean_out = redact_secrets(stdout, &[]);
         let clean_err = redact_secrets(stderr, &[]);
         let mut entry = format!("=== {header} ===\n");
@@ -463,10 +536,14 @@ impl PhaseJournal {
         if !clean_err.is_empty() {
             entry.push_str(&format!("[STDERR]\n{clean_err}\n"));
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&self.log_file)?;
         file.write_all(entry.as_bytes())?;
         Ok(())
     }
@@ -503,7 +580,14 @@ pub fn build_shell_command(script_text: &str) -> Vec<String> {
     {
         build_powershell_command(script_text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        "set -eu; \
+         ifconfig 2>/dev/null | grep -q 'status: active' || { echo 'No active network interface detected' >&2; exit 99; }; \
+         dscacheutil -q host -a name localhost >/dev/null 2>&1 || { echo 'Localhost DNS check failed' >&2; exit 99; }; \
+         exit 0"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         build_bash_command(script_text)
     }
@@ -515,7 +599,14 @@ pub fn restrict_administrators_acl(path: &Path, is_dir: bool) {
     #[cfg(windows)]
     {
         let perm = if is_dir { "(OI)(CI)F" } else { "(F)" };
-        let _ = Command::new("icacls")
+        let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+        let exe = if icacls.is_file() {
+            icacls.as_os_str()
+        } else {
+            std::ffi::OsStr::new("icacls.exe")
+        };
+        if let Ok(status) = Command::new(exe)
             .args([
                 &path.to_string_lossy().to_string(),
                 "/inheritance:r",
@@ -525,18 +616,74 @@ pub fn restrict_administrators_acl(path: &Path, is_dir: bool) {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+        {
+            if !status.success() {
+                tracing::warn!("icacls returned non-zero status for {}", path.display());
+            }
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                tracing::warn!("Refusing to chmod symlink {}", path.display());
+                return;
+            }
+        }
         let mode = if is_dir { 0o700 } else { 0o600 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            tracing::warn!("Failed to set mode {mode:o} on {}: {e}", path.display());
+        }
     }
     #[cfg(not(any(windows, unix)))]
     {
         let _ = (path, is_dir);
     }
+}
+
+fn safe_duration_from_secs(secs: f64, fallback_secs: f64, min_secs: f64) -> Duration {
+    const MAX_SECS: f64 = 86_400.0;
+    let v = if secs.is_finite() {
+        secs
+    } else {
+        fallback_secs
+    };
+    Duration::from_secs_f64(v.clamp(min_secs, MAX_SECS))
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    max_bytes: usize,
+) -> String {
+    use tokio::io::AsyncReadExt;
+    let Some(mut r) = reader.take() else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+                if n > remaining {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if truncated {
+        text.push_str("\n...[output truncated at 4 MiB safety cap]");
+    }
+    text
 }
 
 /// Injectable async subprocess executor for deterministic testing.
@@ -571,7 +718,7 @@ pub async fn run_phase_with_watchdog(
     }
 
     let started = Instant::now();
-    let timeout_dur = Duration::from_secs_f64(timeout_secs.max(0.01));
+    let timeout_dur = safe_duration_from_secs(timeout_secs, DEFAULT_PHASE_TIMEOUT_SECONDS, 0.01);
 
     let (exit_code, stdout, stderr, timed_out) = if let Some(exec) = subprocess_executor {
         match tokio::time::timeout(
@@ -588,6 +735,13 @@ pub async fn run_phase_with_watchdog(
                 true,
             ),
         }
+    } else if cmd.is_empty() {
+        (
+            99,
+            String::new(),
+            "Refusing to execute empty command vector.".to_string(),
+            false,
+        )
     } else {
         let mut command = AsyncCommand::new(&cmd[0]);
         command
@@ -608,20 +762,34 @@ pub async fn run_phase_with_watchdog(
             command.as_std_mut().process_group(0);
         }
 
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let mut job = WindowsJobObject::new();
         if let Some(pid) = child.id() {
             job.assign_pid(pid);
         }
+        const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let run_fut = async {
+            let (out, err, status) = tokio::join!(
+                read_bounded_pipe(stdout_pipe, MAX_PIPE_BYTES),
+                read_bounded_pipe(stderr_pipe, MAX_PIPE_BYTES),
+                child.wait()
+            );
+            (status, out, err)
+        };
 
-        match tokio::time::timeout(timeout_dur, child.wait_with_output()).await {
-            Ok(Ok(output)) => (
-                output.status.code().unwrap_or(99),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(e)) => (99, String::new(), e.to_string(), false),
+        match tokio::time::timeout(timeout_dur, run_fut).await {
+            Ok((Ok(status), out, err)) => {
+                #[cfg(all(unix, not(windows)))]
+                job.clear_reaped();
+                (status.code().unwrap_or(99), out, err, false)
+            }
+            Ok((Err(e), out, err)) => {
+                #[cfg(all(unix, not(windows)))]
+                job.clear_reaped();
+                (99, out, if err.is_empty() { e.to_string() } else { err }, false)
+            }
             Err(_) => {
                 job.terminate(99);
                 (
@@ -730,13 +898,13 @@ pub async fn run_phase_with_lock_retry(
     .await?;
 
     for &delay in backoff_delays {
-        if result.exit_code == 0 || result.reboot_requested || result.timed_out {
+        if result.exit_code == 0 || result.fatal || result.reboot_requested || result.timed_out {
             break;
         }
         if !is_transient_lock_error(&result.stderr) {
             break;
         }
-        tokio::time::sleep(Duration::from_secs_f64(delay.max(0.0))).await;
+        tokio::time::sleep(safe_duration_from_secs(delay, 1.0, 0.0)).await;
         result = run_phase_with_watchdog(
             cmd.clone(),
             phase_index,
@@ -768,7 +936,14 @@ pub fn build_tier2_health_check_script() -> &'static str {
          }; \
          exit 0"
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        "set -eu; \
+         ifconfig 2>/dev/null | grep -q 'status: active' || { echo 'No active network interface detected' >&2; exit 99; }; \
+         dscacheutil -q host -a name localhost >/dev/null 2>&1 || { echo 'Localhost DNS check failed' >&2; exit 99; }; \
+         exit 0"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         "set -eu; \
          if command -v ip >/dev/null 2>&1; then \
@@ -875,8 +1050,16 @@ pub fn build_reboot_resume_task_script(
     app_executable: &str,
     interactive_user: Option<&str>,
 ) -> String {
+    let safe_tid = if crate::db::is_safe_thread_id(thread_id) {
+        thread_id.to_string()
+    } else {
+        thread_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect()
+    };
     let escaped_exe = escape_ps_single_quoted(app_executable);
-    let escaped_tid = escape_ps_single_quoted(thread_id);
+    let escaped_tid = escape_ps_single_quoted(&safe_tid);
     let user_expr = if let Some(u) = interactive_user {
         format!("$user = '{}'", escape_ps_single_quoted(u))
     } else {
@@ -940,14 +1123,21 @@ fn enable_shutdown_privilege() -> bool {
     ok
 }
 
-/// Build an XDG autostart `.desktop` entry for resuming a FixAI session after Linux reboot.
+/// Build an XDG autostart `.desktop` entry for resuming a Kestrel session after Linux reboot.
 pub fn build_linux_autostart_desktop(thread_id: &str, app_executable: &str) -> String {
-    let safe_exe = app_executable.replace('\n', " ").replace('\r', " ");
-    let safe_tid = thread_id.replace('\n', " ").replace('\r', " ");
+    let safe_exe = app_executable
+        .replace(['\n', '\r'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    let safe_tid: String = thread_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .collect();
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=FixAI Reboot Resume\n\
+         Name=Kestrel Reboot Resume\n\
          Exec=\"{safe_exe}\" --resume-session {safe_tid}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
@@ -958,7 +1148,7 @@ pub fn build_linux_autostart_desktop(thread_id: &str, app_executable: &str) -> S
 fn linux_autostart_file() -> Option<PathBuf> {
     if let Ok(cfg) = env::var("XDG_CONFIG_HOME") {
         let trimmed = cfg.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
             return Some(PathBuf::from(trimmed).join("autostart").join("fixai-reboot-resume.desktop"));
         }
     }
@@ -983,8 +1173,10 @@ pub fn initiate_reboot_handshake(
         .unwrap_or_else(resolve_app_executable);
     let register_script = if cfg!(target_os = "linux") {
         build_linux_autostart_desktop(thread_id, &exe)
-    } else {
+    } else if cfg!(windows) {
         build_reboot_resume_task_script(thread_id, &exe, None)
+    } else {
+        format!("# macOS reboot resume requires manual relaunch: {exe} --resume-session {thread_id}")
     };
 
     #[cfg(windows)]

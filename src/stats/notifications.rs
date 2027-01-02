@@ -58,16 +58,30 @@ impl JsonlFileAlarmSink {
 #[async_trait]
 impl AlarmSink for JsonlFileAlarmSink {
     async fn notify(&self, event: &AlarmEvent) {
-        let Ok(raw) = serde_json::to_string(event) else {
+        let mut redacted_event = event.clone();
+        redacted_event.message = redact_secrets(&redacted_event.message, &[]);
+        let Ok(raw) = serde_json::to_string(&redacted_event) else {
             return;
         };
         let clean = redact_secrets(&raw, &[]);
         let path = self.path.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            if fs::metadata(&path).map(|m| m.len() >= MAX_LOG_BYTES).unwrap_or(false) {
+                let rotated = path.with_extension("jsonl.1");
+                let _ = fs::rename(&path, rotated);
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&path) {
                 let _ = writeln!(file, "{clean}");
             }
         })
@@ -114,8 +128,9 @@ impl AlarmSink for WebhookAlarmSink {
             tracing::warn!("Refusing webhook URL due to resolved IP check: {e}");
             return;
         }
+        let safe_msg = redact_secrets(&event.message, &[]);
         let body = json!({
-            "source": "fixai-stats",
+            "source": "kestrel-stats",
             "rule_id": event.rule_id,
             "metric": event.metric,
             "kind": event.kind,
@@ -123,7 +138,7 @@ impl AlarmSink for WebhookAlarmSink {
             "value": event.value,
             "threshold": event.threshold,
             "unit": event.unit,
-            "text": event.message,
+            "text": safe_msg,
             "timestamp_unix_ms": event.timestamp_unix_ms,
         });
         if let Err(e) = self.client.post(&validated).json(&body).send().await {
@@ -148,7 +163,8 @@ impl AlarmSink for WindowsToastAlarmSink {
             } else {
                 format!("Kestrel Stats — {:?} Alarm", event.severity)
             };
-            let body = crate::runner::escape_ps_single_quoted(&event.message);
+            let safe_msg = redact_secrets(&event.message, &[]);
+            let body = crate::runner::escape_ps_single_quoted(&safe_msg);
             let safe_title = crate::runner::escape_ps_single_quoted(&title);
             let script = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
@@ -187,19 +203,19 @@ impl AlarmSink for LinuxNotifyAlarmSink {
         #[cfg(target_os = "linux")]
         {
             let title = if event.kind == "resolved" {
-                "FixAI Stats — Alarm Resolved".to_string()
+                "Kestrel Stats — Alarm Resolved".to_string()
             } else {
-                format!("FixAI Stats — {:?} Alarm", event.severity)
+                format!("Kestrel Stats — {:?} Alarm", event.severity)
             };
             let urgency = match event.severity {
                 AlarmSeverity::Critical if event.kind != "resolved" => "critical",
                 AlarmSeverity::Warning if event.kind != "resolved" => "normal",
                 _ => "low",
             };
-            let body = event.message.clone();
+            let body = redact_secrets(&event.message, &[]);
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=FixAI", "--urgency", urgency, "--", &title, &body])
+                    .args(["--app-name=Kestrel", "--urgency", urgency, "--", &title, &body])
                     .env_clear()
                     .envs(crate::runner::build_sanitized_env())
                     .stdout(std::process::Stdio::null())

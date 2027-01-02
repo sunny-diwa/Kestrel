@@ -59,8 +59,15 @@ pub async fn run_health_check_once(
     min_mean_score: f64,
     db: Option<&DatabaseManager>,
 ) -> Result<HealthCheckOutcome> {
-    let raw = std::fs::read_to_string(eval_file)?;
+    if !min_mean_score.is_finite() || !(0.0..=1.0).contains(&min_mean_score) {
+        anyhow::bail!("min_mean_score must be a finite number in 0.0..=1.0");
+    }
+    let path_owned = eval_file.to_path_buf();
+    let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_owned)).await??;
     let cases: Vec<EvalCase> = serde_json::from_str(&raw)?;
+    if cases.is_empty() {
+        anyhow::bail!("Eval file contains zero cases; refusing vacuous pass.");
+    }
     let mut deps = RuntimeDependencies::default();
     deps.mock_mode = true;
     deps.auto_approve_verification = true;
@@ -71,7 +78,10 @@ pub async fn run_health_check_once(
         persist_and_publish_evals(&c.report, db).await;
     }
 
-    let ok = summary.passed == summary.total && summary.mean_score >= min_mean_score;
+    let ok = summary.total > 0
+        && summary.passed == summary.total
+        && summary.mean_score.is_finite()
+        && summary.mean_score >= min_mean_score;
     let alarm = if ok {
         None
     } else {

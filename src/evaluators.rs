@@ -48,6 +48,9 @@ pub struct SessionEvalReport {
 }
 
 fn round3(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     (v.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
 }
 
@@ -64,7 +67,11 @@ pub fn eval_security_isolation(state: &TroubleshooterState) -> EvalScore {
     {
         let trimmed = s.trim();
         if trimmed.len() >= 4 && !state.user_facts.iter().any(|f| f == s) && serialized.contains(trimmed) {
-            leaked.push(trimmed.chars().take(60).collect::<String>());
+            let safe: String = crate::runner::redact_secrets(trimmed, &[])
+                .chars()
+                .take(60)
+                .collect();
+            leaked.push(safe);
         }
     }
     let passed = leaked.is_empty();

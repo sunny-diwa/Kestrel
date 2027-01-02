@@ -432,7 +432,9 @@ impl FixAIServer {
                 let weak = req_weak.clone();
                 Box::pin(async move {
                     if let Some(srv) = weak.upgrade() {
-                        if let Ok(val) = serde_json::to_value(&req) {
+                        if let Ok(mut val) = serde_json::to_value(&req) {
+                            let safe_val = crate::langsmith::redact_value(&val, &[]);
+                            val = safe_val;
                             srv.send_to(SERVER_EVENT_COMMAND_APPROVAL_REQUEST, val, None, None);
                         }
                     }
@@ -2343,7 +2345,8 @@ impl FixAIServer {
                     .set_config("selected_provider", &parsed.provider_id)?;
                 self.db_manager.set_config("selected_model", &parsed.model)?;
                 if !parsed.base_url.trim().is_empty() {
-                    validate_outbound_url(&parsed.base_url, true)?;
+                    let allow_loopback = parsed.mode != "cloud";
+                    validate_outbound_url(&parsed.base_url, allow_loopback)?;
                 }
                 self.db_manager
                     .set_config("external_endpoint_url", &parsed.base_url)?;
@@ -2376,11 +2379,15 @@ impl FixAIServer {
                         "external_local"
                     };
                     if !target.is_empty() {
-                        let _ = write_api_key(target, &parsed.api_key);
+                        if let Err(e) = write_api_key(target, &parsed.api_key) {
+                            tracing::warn!("Failed to store API key for '{target}': {e}");
+                        }
                     }
                 }
                 if !parsed.tavily_key.is_empty() {
-                    let _ = write_api_key("tavily", &parsed.tavily_key);
+                    if let Err(e) = write_api_key("tavily", &parsed.tavily_key) {
+                        tracing::warn!("Failed to store Tavily API key: {e}");
+                    }
                 }
                 if !self.mock_mode {
                     let _ = self.aconfigure_llm_from_db().await;
@@ -3063,7 +3070,11 @@ impl FixAIServer {
             CLIENT_EVENT_SUBMIT_USER_FEEDBACK => {
                 let parsed: crate::protocol::SubmitUserFeedbackPayload =
                     serde_json::from_value(payload)?;
-                let clamped = parsed.score.clamp(0.0, 1.0);
+                let clamped = if parsed.score.is_finite() {
+                    parsed.score.clamp(0.0, 1.0)
+                } else {
+                    anyhow::bail!("Feedback score must be a finite number in 0.0..=1.0.");
+                };
                 let safe_comment = crate::langsmith::redact_langsmith_text(&parsed.comment, &[]);
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let eval_row = crate::db::EvalResultRow {

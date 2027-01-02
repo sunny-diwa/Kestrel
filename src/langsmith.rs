@@ -201,7 +201,7 @@ pub fn langsmith_config_from_env(dev_mode: bool) -> Result<Option<LangSmithConfi
 fn x_api_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(x-api-key['":\s=]+)[A-Za-z0-9._-]{8,}"#)
+        Regex::new(r#"(?i)(x-api-key['":\s=]+)[A-Za-z0-9._/+=-]{4,}"#)
             .expect("valid x-api-key redaction regex")
     })
 }
@@ -215,10 +215,18 @@ fn is_sensitive_key(key: &str) -> bool {
             | "x-api-key"
             | "x-goog-api-key"
             | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-tenant-id"
             | "bearer"
             | "password"
             | "passwd"
             | "secret"
+            | "private_key"
+            | "jwt"
+            | "credential"
+            | "credentials"
             | "token"
             | "access_token"
             | "refresh_token"
@@ -229,6 +237,9 @@ fn is_sensitive_key(key: &str) -> bool {
     ) || lower.ends_with("_api_key")
         || lower.ends_with("_secret")
         || lower.ends_with("_password")
+        || lower.ends_with("_token")
+        || lower.ends_with("_key")
+        || lower.ends_with("_auth")
 }
 
 /// Redact secrets from an arbitrary string before sending to LangSmith.
@@ -585,7 +596,11 @@ impl LangSmithTracer {
         score: f64,
         comment: &str,
     ) -> Result<()> {
-        let clamped = score.clamp(0.0, 1.0);
+        let clamped = if score.is_finite() {
+            score.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let safe_comment = redact_langsmith_text(comment, &self.api_key_redaction);
         let payload = json!({
             "run_id": run_id.to_string(),
@@ -608,8 +623,17 @@ impl LangSmithTracer {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let preview: String = body.chars().take(240).collect();
+            use futures_util::StreamExt;
+            let mut buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(Ok(chunk)) = stream.next().await {
+                let take = (4096usize).saturating_sub(buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= 4096 {
+                    break;
+                }
+            }
+            let preview: String = String::from_utf8_lossy(&buf).chars().take(240).collect();
             bail!(
                 "LangSmith POST /feedback returned HTTP {}: {}",
                 status,
@@ -622,7 +646,14 @@ impl LangSmithTracer {
     /// Flush pending events and gracefully stop the background worker task.
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(TracerCommand::Shutdown(reply_tx)).await.is_ok() {
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                self.tx.send(TracerCommand::Shutdown(reply_tx))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             let _ = tokio::time::timeout(Duration::from_secs(12), reply_rx).await;
         }
         let handle = self.worker.lock().ok().and_then(|mut g| g.take());
