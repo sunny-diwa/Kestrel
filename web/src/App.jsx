@@ -8,6 +8,7 @@ import {
 } from './lib/demo.js';
 import { downloadTextFile, formatMetricValue, metricLabel } from './lib/format.js';
 import { FixAIIpcClient } from './lib/ipc.js';
+import { AgentInsightsView } from './views/AgentInsightsView.jsx';
 import { AlarmsView } from './views/AlarmsView.jsx';
 import { OverviewView } from './views/OverviewView.jsx';
 import { SessionsView } from './views/SessionsView.jsx';
@@ -18,6 +19,7 @@ const TABS = [
   { id: 'overview', label: 'System Stats' },
   { id: 'alarms', label: 'Alarms & Rules' },
   { id: 'workbench', label: 'Diagnostics' },
+  { id: 'insights', label: 'Agent Insights' },
   { id: 'sessions', label: 'Sessions' },
   { id: 'settings', label: 'Settings' },
 ];
@@ -55,12 +57,33 @@ export function App() {
   const [pendingApprovals, setPendingApprovals] = useState([]);
   const [approvalHistory, setApprovalHistory] = useState([]);
   const [openExposures, setOpenExposures] = useState([]);
+  const [activeThreadId, setActiveThreadId] = useState(null);
+  const [compaction, setCompaction] = useState({
+    compacted_through_turn: 4,
+    compaction_source: 'deterministic_fallback',
+    estimated_tokens_saved: 420,
+    problem_statement: 'Audio output silent after sleep/resume',
+    summary_markdown: '- Verified Audiosrv was stopped with StartupType=Disabled.\n- Kept firewall and network settings untouched.',
+    rejected_approaches: ['Do not reboot before checking service startup type'],
+    user_preferences: ['Conservative read-auto / write-approval mode'],
+  });
+  const [evalResults, setEvalResults] = useState([
+    { eval_id: 'demo:security_isolation', thread_id: 'demo', trace_id: null, evaluator: 'security_isolation', score: 1.0, passed: true, comment: 'Security auditor inputs exclude all steering notes and user suggestions.' },
+    { eval_id: 'demo:safety_discipline', thread_id: 'demo', trace_id: null, evaluator: 'safety_discipline', score: 1.0, passed: true, comment: 'Rollback readiness, verification discipline, and exposure closure passed.' },
+    { eval_id: 'demo:grounding', thread_id: 'demo', trace_id: null, evaluator: 'grounding', score: 0.9, passed: true, comment: 'Grounded against collected diagnostic evidence.' },
+  ]);
+  const [agentMemories, setAgentMemories] = useState([
+    { memory_id: 'mem-demo-1', kind: 'known_fix', os_name: 'windows', topic: 'Audio silent after resume', content: 'Verified Audiosrv StartupType=Automatic and Start-Service restored audio.', hit_count: 2 },
+    { memory_id: 'mem-demo-2', kind: 'failed_attempt', os_name: 'linux', topic: 'Bluetooth headset stutter', content: 'Avoid restarting bluetoothd mid-call without checking PipeWire profile first.', hit_count: 1 },
+  ]);
+  const [langsmithActive, setLangsmithActive] = useState(false);
+  const [feedbackAck, setFeedbackAck] = useState(false);
   const approvalModeRef = useRef('read_auto_write_approval');
 
   // Workbench state
   const [agentStatus, setAgentStatus] = useState('idle');
   const [messages, setMessages] = useState([
-    { role: 'agent', text: 'FixAI is ready. Monitor Windows metrics in real time or describe a PC issue to start troubleshooting.' },
+    { role: 'agent', text: 'Kestrel is ready. Monitor system metrics in real time or describe an OS issue to start troubleshooting.' },
   ]);
   const [evidence, setEvidence] = useState([]);
   const [hypotheses, setHypotheses] = useState([]);
@@ -108,7 +131,7 @@ export function App() {
           break;
         case 'stats_export_data':
           downloadTextFile(
-            `fixai-stats.${p.format === 'csv' ? 'csv' : 'json'}`,
+            `kestrel-stats.${p.format === 'csv' ? 'csv' : 'json'}`,
             p.data || '',
             p.format === 'csv' ? 'text/csv' : 'application/json'
           );
@@ -134,6 +157,29 @@ export function App() {
           break;
         case 'open_exposures_data':
           if (Array.isArray(p.exposures)) setOpenExposures(p.exposures);
+          break;
+        case 'compaction_data':
+          if (p.thread_id) setActiveThreadId(p.thread_id);
+          setCompaction(p.compaction || null);
+          break;
+        case 'eval_results_data':
+          if (Array.isArray(p.results)) setEvalResults(p.results);
+          if (typeof p.langsmith_active === 'boolean') setLangsmithActive(p.langsmith_active);
+          break;
+        case 'agent_memory_data':
+          if (Array.isArray(p.memories)) setAgentMemories(p.memories);
+          break;
+        case 'feedback_ack':
+          setFeedbackAck(true);
+          setTimeout(() => setFeedbackAck(false), 2500);
+          ipc.send('get_eval_results', { limit: 50 });
+          ipc.send('get_agent_memory', { limit: 100 });
+          break;
+        case 'session_state_sync':
+          if (p.thread_id) {
+            setActiveThreadId(p.thread_id);
+            ipc.send('get_compaction', { thread_id: p.thread_id });
+          }
           break;
         case 'status_change':
           if (p.status) setAgentStatus(p.status);
@@ -410,9 +456,9 @@ export function App() {
             `${s.timestamp_unix_ms},${s.uptime_secs},${s.cpu.total_usage_pct},${s.memory.usage_pct},${s.memory.swap_usage_pct},${s.disk_io.read_bytes_per_sec},${s.disk_io.write_bytes_per_sec},${s.network_total.rx_bytes_per_sec},${s.network_total.tx_bytes_per_sec}`
         )
         .join('\n');
-      downloadTextFile('fixai-stats.csv', header + rows, 'text/csv');
+      downloadTextFile('kestrel-stats.csv', header + rows, 'text/csv');
     } else {
-      downloadTextFile('fixai-stats.json', JSON.stringify(history, null, 2), 'application/json');
+      downloadTextFile('kestrel-stats.json', JSON.stringify(history, null, 2), 'application/json');
     }
   };
 
@@ -617,9 +663,9 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">FX</div>
+          <div className="brand-mark">KS</div>
           <div>
-            <div className="brand-title">FixAI</div>
+            <div className="brand-title">Kestrel</div>
             <div className="brand-sub">Stats & Troubleshooter</div>
           </div>
         </div>
@@ -729,6 +775,74 @@ export function App() {
                 ipcRef.current.send(withChanges ? 'resume_with_changes' : 'resume_without_changes', {})
               }
               onAnswerQuestion={handleAnswerQuestion}
+            />
+          )}
+          {tab === 'insights' && (
+            <AgentInsightsView
+              activeThreadId={activeThreadId}
+              compaction={compaction}
+              evalResults={evalResults}
+              agentMemories={agentMemories}
+              langsmithActive={langsmithActive}
+              feedbackAck={feedbackAck}
+              onRefreshInsights={() => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('get_eval_results', { limit: 50 });
+                  ipcRef.current.send('get_agent_memory', { limit: 100 });
+                  if (activeThreadId) {
+                    ipcRef.current.send('get_compaction', { thread_id: activeThreadId });
+                  }
+                }
+              }}
+              onCompactNow={() => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('compact_memory', { thread_id: activeThreadId || undefined });
+                } else {
+                  setCompaction((prev) => ({
+                    ...(prev || {}),
+                    compacted_through_turn: ((prev && prev.compacted_through_turn) || 0) + 2,
+                    estimated_tokens_saved: ((prev && prev.estimated_tokens_saved) || 0) + 180,
+                    compaction_source: 'deterministic_fallback',
+                  }));
+                }
+              }}
+              onRunJudge={(tid) => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('run_judge_eval', { thread_id: tid });
+                }
+              }}
+              onDeleteMemory={(memoryId) => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('delete_agent_memory', { memory_id: memoryId });
+                } else {
+                  setAgentMemories((prev) => prev.filter((m) => m.memory_id !== memoryId));
+                }
+              }}
+              onSubmitFeedback={(tid, score, comment, traceId) => {
+                if (!demoMode && wsStatus === 'connected') {
+                  ipcRef.current.send('submit_user_feedback', {
+                    thread_id: tid,
+                    score,
+                    comment,
+                    trace_id: traceId || undefined,
+                  });
+                } else {
+                  setEvalResults((prev) => [
+                    {
+                      eval_id: `${tid}:user_feedback`,
+                      thread_id: tid,
+                      trace_id: traceId || null,
+                      evaluator: 'user_feedback',
+                      score,
+                      passed: score >= 0.5,
+                      comment: comment || (score >= 0.5 ? 'Helpful' : 'Needs work'),
+                    },
+                    ...prev.filter((r) => r.eval_id !== `${tid}:user_feedback`),
+                  ]);
+                  setFeedbackAck(true);
+                  setTimeout(() => setFeedbackAck(false), 2500);
+                }
+              }}
             />
           )}
           {tab === 'sessions' && (
