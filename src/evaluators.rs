@@ -84,11 +84,18 @@ pub fn eval_security_isolation(state: &TroubleshooterState) -> EvalScore {
 
 /// Detect repeated node bigrams/oscillation and retry saturation.
 pub fn eval_loop_detection(state: &TroubleshooterState, visited_nodes: &[String]) -> EvalScore {
+    // Collapse consecutive parallel fan-out entries so sibling workers are not mistaken for loops.
+    let mut seq: Vec<&str> = Vec::with_capacity(visited_nodes.len());
+    for n in visited_nodes {
+        let s = n.as_str();
+        if (s == "Evidence_SubGraph" || s == "web_search") && seq.last() == Some(&s) {
+            continue;
+        }
+        seq.push(s);
+    }
     let mut bigram_counts: HashMap<(&str, &str), usize> = HashMap::new();
-    for pair in visited_nodes.windows(2) {
-        *bigram_counts
-            .entry((pair[0].as_str(), pair[1].as_str()))
-            .or_insert(0) += 1;
+    for pair in seq.windows(2) {
+        *bigram_counts.entry((pair[0], pair[1])).or_insert(0) += 1;
     }
     let max_bigram_repeat = bigram_counts.values().copied().max().unwrap_or(0);
     let total_retries = state.script_retries

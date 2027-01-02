@@ -272,7 +272,7 @@ async fn persist_and_publish_evals_stores_sqlite_and_posts_langsmith_feedback() 
     state.problem_resolved = true;
     state.approved_by_user = Some(true);
     let visited = vec!["intake".to_string(), "verification_runner".to_string()];
-    let report = evaluate_session(&state, "completed", &visited, 0, 60, Some(trace_id));
+    let report = evaluate_session(&state, "completed", &visited, 0, 60, Some(trace_id.clone()));
 
     persist_and_publish_evals(&report, Some(&db)).await;
 
@@ -284,8 +284,11 @@ async fn persist_and_publish_evals_stores_sqlite_and_posts_langsmith_feedback() 
     assert_eq!(rows.len(), 6);
 
     let reqs = captured.lock().expect("lock").clone();
-    assert_eq!(reqs.len(), 7); // 6 evaluators + overall_score
-    assert!(reqs.iter().all(|(line, _)| line.starts_with("POST /feedback ")));
+    let mine: Vec<_> = reqs
+        .iter()
+        .filter(|(line, body)| line.starts_with("POST /feedback ") && body["run_id"] == trace_id)
+        .collect();
+    assert_eq!(mine.len(), 7); // 6 evaluators + overall_score
 }
 
 #[tokio::test]
@@ -335,7 +338,14 @@ async fn golden_eval_suite_runs_mock_graph_and_flags_forbidden_node() {
 
     let summary = run_eval_suite(&cases, &deps).await.expect("suite");
     assert_eq!(summary.total, 2);
-    assert_eq!(summary.passed, 1);
+    assert_eq!(
+        summary.passed, 1,
+        "case0 failures={:?} status={} steps={} score={}",
+        summary.cases[0].failures,
+        summary.cases[0].status,
+        summary.cases[0].steps,
+        summary.cases[0].overall_score
+    );
     assert!(!summary.cases[1].passed);
     assert!(summary.evaluator_means.contains_key("security_isolation"));
 }

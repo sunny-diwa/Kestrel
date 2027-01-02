@@ -395,7 +395,7 @@ impl RunBudget {
     pub fn new(max_llm_calls: usize, max_estimated_tokens: usize, max_wall_time: Duration) -> Self {
         Self {
             max_llm_calls: max_llm_calls.max(1),
-            max_estimated_tokens: max_estimated_tokens.max(100),
+            max_estimated_tokens: max_estimated_tokens.max(1),
             max_wall_time,
             llm_calls: 0,
             estimated_tokens: 0,

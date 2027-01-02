@@ -37,7 +37,7 @@ jobs:
       - name: Check all targets
         run: cargo check --all-targets
       - name: Run tests
-        run: cargo test
+        run: cargo test --no-fail-fast
       - name: Run clippy (informational)
         continue-on-error: true
         run: cargo clippy --all-targets
