@@ -7,7 +7,7 @@ import {
   nextDemoSnapshot,
 } from './lib/demo.js';
 import { downloadTextFile, formatMetricValue, metricLabel } from './lib/format.js';
-import { FixAIIpcClient } from './lib/ipc.js';
+import { KestrelIpcClient } from './lib/ipc.js';
 import { AgentInsightsView } from './views/AgentInsightsView.jsx';
 import { AlarmsView } from './views/AlarmsView.jsx';
 import { OverviewView } from './views/OverviewView.jsx';
@@ -26,7 +26,7 @@ const TABS = [
 
 export function App() {
   const ipcRef = useRef(null);
-  if (!ipcRef.current) ipcRef.current = new FixAIIpcClient();
+  if (!ipcRef.current) ipcRef.current = new KestrelIpcClient();
 
   const [tab, setTab] = useState('overview');
   const [theme, setTheme] = useState('black');

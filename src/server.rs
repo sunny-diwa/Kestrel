@@ -140,7 +140,10 @@ struct ServerMutableState {
     runtime_deps: RuntimeDependencies,
 }
 
-/// Hosts FixAI's WebSocket IPC server and coordinates `GraphRunner` + `ConversationHandler`.
+/// Canonical Kestrel alias for `FixAIServer`.
+pub type KestrelServer = FixAIServer;
+
+/// Hosts Kestrel's WebSocket IPC server and coordinates `GraphRunner` + `ConversationHandler`.
 pub struct FixAIServer {
     pub db_path: PathBuf,
     pub ipc_secret_path: PathBuf,
@@ -184,7 +187,10 @@ impl FixAIServer {
         let resolved_secret = ipc_secret_path.unwrap_or_else(get_default_ipc_secret_path);
         let db_manager = DatabaseManager::new(Some(resolved_db.clone()))?;
         let token = random_token(32);
-        let nonce = std::env::var("FIXAI_IPC_NONCE")
+        let nonce = std::env::var("KESTREL_IPC_NONCE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("FIXAI_IPC_NONCE").ok().filter(|s| !s.is_empty()))
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
@@ -423,10 +429,11 @@ impl FixAIServer {
         }
 
         let allow_non_loopback =
-            std::env::var("FIXAI_ALLOW_NON_LOOPBACK").as_deref() == Ok("1");
+            std::env::var("KESTREL_ALLOW_NON_LOOPBACK").as_deref() == Ok("1")
+                || std::env::var("FIXAI_ALLOW_NON_LOOPBACK").as_deref() == Ok("1");
         if !is_loopback_host(&self.host) && !allow_non_loopback {
             anyhow::bail!(
-                "Refusing to bind FixAI WebSocket server to non-loopback host '{}'. Set FIXAI_ALLOW_NON_LOOPBACK=1 to override.",
+                "Refusing to bind Kestrel WebSocket server to non-loopback host '{}'. Set KESTREL_ALLOW_NON_LOOPBACK=1 (or legacy FIXAI_ALLOW_NON_LOOPBACK=1) to override.",
                 self.host
             );
         }

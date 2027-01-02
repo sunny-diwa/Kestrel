@@ -1,7 +1,7 @@
 /**
  * Minimal WebSocket IPC client matching Kestrel Rust `src/protocol.rs` WSEnvelope format.
  */
-export class FixAIIpcClient {
+export class KestrelIpcClient {
   constructor() {
     this.ws = null;
     this.seq = 0;

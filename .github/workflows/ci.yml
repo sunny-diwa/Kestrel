@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -67,3 +68,39 @@ jobs:
         run: npm --prefix web ci
       - name: Build production bundle
         run: npm --prefix web run build
+
+  release:
+    name: Release binary (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    needs: [rust, web]
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: kestrel-linux-x86_64
+            bin: target/release/kestrel
+          - os: windows-latest
+            artifact: kestrel-windows-x86_64.exe
+            bin: target/release/kestrel.exe
+    steps:
+      - name: Checkout repository (SHA-256 safe)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "refs/tags/${REF_NAME}:refs/tags/${REF_NAME}"
+          git checkout --detach "refs/tags/${REF_NAME}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build stripped release binary
+        run: cargo build --release
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}

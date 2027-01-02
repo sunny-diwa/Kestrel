@@ -21,6 +21,7 @@ export function AgentInsightsView({
 }) {
   const [fbComment, setFbComment] = useState('');
   const [memoryFilter, setMemoryFilter] = useState('all');
+  const [copiedTrace, setCopiedTrace] = useState(false);
 
   const latestTraceId = useMemo(() => {
     const found = evalResults.find((r) => r.trace_id);
@@ -31,6 +32,20 @@ export function AgentInsightsView({
     if (!evalResults.length) return null;
     const sum = evalResults.reduce((acc, r) => acc + (Number(r.score) || 0), 0);
     return sum / evalResults.length;
+  }, [evalResults]);
+
+  const trendPoints = useMemo(() => {
+    const ordered = [...evalResults].reverse().slice(-24);
+    if (ordered.length < 2) return '';
+    const w = 220;
+    const h = 36;
+    return ordered
+      .map((r, i) => {
+        const x = (i / (ordered.length - 1)) * w;
+        const y = h - Math.max(0, Math.min(1, Number(r.score) || 0)) * (h - 6) - 3;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
   }, [evalResults]);
 
   const filteredMemories = useMemo(() => {
@@ -46,7 +61,29 @@ export function AgentInsightsView({
             LangSmith: {langsmithActive ? 'Active' : 'Off'}
           </span>
           {latestTraceId && (
-            <span className="badge info">Trace {latestTraceId.slice(0, 8)}</span>
+            <span className="row" style={{ gap: 4 }}>
+              <a
+                className="badge info"
+                href="https://smith.langchain.com"
+                target="_blank"
+                rel="noreferrer"
+                title={`Open LangSmith (trace ${latestTraceId})`}
+                style={{ textDecoration: 'none' }}
+              >
+                Trace {latestTraceId.slice(0, 8)} ↗
+              </a>
+              <button
+                className="btn sm"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={() => {
+                  navigator.clipboard?.writeText(latestTraceId);
+                  setCopiedTrace(true);
+                  setTimeout(() => setCopiedTrace(false), 1800);
+                }}
+              >
+                {copiedTrace ? 'Copied' : 'Copy ID'}
+              </button>
+            </span>
           )}
           {meanEvalScore !== null && (
             <span className={`badge ${scoreBadgeClass(meanEvalScore)}`}>
@@ -116,11 +153,24 @@ export function AgentInsightsView({
 
       {/* Evaluators */}
       <section className="card">
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
           <strong>Agent Evaluators ({evalResults.length})</strong>
-          <span className="muted" style={{ fontSize: 11.5 }}>
-            Deterministic + LLM-as-Judge · synced to LangSmith feedback
-          </span>
+          <div className="row" style={{ gap: 10 }}>
+            {trendPoints && (
+              <svg width="220" height="36" viewBox="0 0 220 36" aria-label="Evaluator score trend">
+                <polyline
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  opacity="0.85"
+                  points={trendPoints}
+                />
+              </svg>
+            )}
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              Deterministic + LLM-as-Judge · synced to LangSmith feedback
+            </span>
+          </div>
         </div>
         {evalResults.length === 0 ? (
           <div className="muted" style={{ fontSize: 12.5 }}>No evaluation records yet.</div>
