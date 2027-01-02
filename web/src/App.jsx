@@ -130,12 +130,50 @@ export function App() {
         case 'stats_alarm_history':
           if (Array.isArray(p.events)) setAlarmEvents(p.events);
           break;
-        case 'stats_export_data':
+        case 'stats_export_data': {
+          const isCsv = String(p.format || '').toLowerCase() === 'csv';
           downloadTextFile(
-            `kestrel-stats.${p.format === 'csv' ? 'csv' : 'json'}`,
+            `kestrel-stats.${isCsv ? 'csv' : 'json'}`,
             p.data || '',
-            p.format === 'csv' ? 'text/csv' : 'application/json'
+            isCsv ? 'text/csv' : 'application/json'
           );
+          break;
+        }
+        case 'stats_diagnostics_context_data':
+          setSettings((prev) => ({ ...(prev || {}), diagnostics_context: p }));
+          break;
+        case 'error':
+          if (p.message) {
+            setMessages((prev) => [...prev, { role: 'agent', text: `Error: ${p.message}` }]);
+          }
+          break;
+        case 'paused':
+          setAgentStatus('waiting_for_user');
+          break;
+        case 'resumed':
+          setAgentStatus('running');
+          break;
+        case 'node_start':
+          if (p.display_name || p.node) {
+            setAgentStatus(`running: ${p.display_name || p.node}`);
+          }
+          break;
+        case 'node_complete':
+          if (p.node) {
+            setStreamPreview('');
+          }
+          break;
+        case 'close_status':
+        case 'close_warning':
+          if (p.message) {
+            setMessages((prev) => [...prev, { role: 'agent', text: p.message }]);
+          }
+          break;
+        case 'reboot_required':
+          setAgentStatus('reboot_required');
+          if (p.message) {
+            setMessages((prev) => [...prev, { role: 'agent', text: p.message }]);
+          }
           break;
         case 'sessions_list':
           if (Array.isArray(p.sessions)) setSessions(p.sessions);

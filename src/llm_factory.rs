@@ -527,22 +527,32 @@ impl HttpChatClient {
             .error_for_status()?;
 
         let mut acc = String::new();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
+        const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
         while let Some(chunk) = resp.chunk().await? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].to_string();
-                buf.drain(..=pos);
+            if buf.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
+                bail!("SSE stream buffer exceeded 4 MiB safety limit.");
+            }
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                if raw_line.len() > MAX_SSE_LINE_BYTES {
+                    bail!("SSE line exceeded 256 KiB safety limit.");
+                }
+                let line = String::from_utf8_lossy(&raw_line);
                 if let Some(delta) = parse_sse_delta_line(&line) {
                     acc.push_str(&delta);
                     on_token(delta);
                 }
             }
         }
-        if !buf.trim().is_empty() {
-            if let Some(delta) = parse_sse_delta_line(&buf) {
-                acc.push_str(&delta);
-                on_token(delta);
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf);
+            if !line.trim().is_empty() {
+                if let Some(delta) = parse_sse_delta_line(&line) {
+                    acc.push_str(&delta);
+                    on_token(delta);
+                }
             }
         }
         Ok(acc)
@@ -789,7 +799,19 @@ impl ChatClient for HttpChatClient {
         }
         match &self.kind {
             ProviderKind::OpenAICompatible { base_url } => {
-                let text = self
+                let run_handle = crate::langsmith::start_global_run(
+                    "kestrel.llm_stream",
+                    crate::langsmith::RunType::Llm,
+                    json!({
+                        "model": self.model_name,
+                        "system_prompt": system_prompt,
+                        "user_prompt": user_prompt,
+                    }),
+                    None,
+                    vec!["kestrel".to_string(), "stream".to_string()],
+                    json!({"stream": true}),
+                );
+                let res = self
                     .call_openai_compatible_stream(
                         base_url,
                         system_prompt,
@@ -797,12 +819,30 @@ impl ChatClient for HttpChatClient {
                         max_tokens,
                         &on_token,
                     )
-                    .await?;
-                crate::agent_memory::record_global_llm_usage(
-                    system_prompt.len() + user_prompt.len(),
-                    text.len(),
-                );
-                Ok(text)
+                    .await;
+                match res {
+                    Ok(text) => {
+                        crate::agent_memory::record_global_llm_usage(
+                            system_prompt.len() + user_prompt.len(),
+                            text.len(),
+                        );
+                        if let Some(run) = run_handle {
+                            run.finish_ok(json!({"output": text}), None);
+                        }
+                        Ok(text)
+                    }
+                    Err(e) => {
+                        crate::agent_memory::record_global_llm_usage(
+                            system_prompt.len() + user_prompt.len(),
+                            0,
+                        );
+                        let safe_err = sanitize_error_message(&e.to_string(), &self.api_key);
+                        if let Some(run) = run_handle {
+                            run.finish_err(&safe_err, None);
+                        }
+                        Err(anyhow::anyhow!("{safe_err}"))
+                    }
+                }
             }
             _ => {
                 let full = self

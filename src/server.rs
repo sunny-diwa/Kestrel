@@ -269,6 +269,7 @@ impl FixAIServer {
         let deps = runtime_deps.unwrap_or_else(|| {
             let mut d = RuntimeDependencies::default();
             d.mock_mode = mock_mode;
+            d.db_manager = Some(db_manager.clone());
             d
         });
 
@@ -2418,7 +2419,7 @@ impl FixAIServer {
                     SERVER_EVENT_SETTINGS_DATA,
                     self.build_settings_payload(),
                     req_id,
-                    None,
+                    Some(client_id),
                 );
                 Ok(())
             }
@@ -2726,11 +2727,12 @@ impl FixAIServer {
             CLIENT_EVENT_STATS_EXPORT => {
                 let parsed: crate::protocol::StatsExportPayload =
                     serde_json::from_value(payload).unwrap_or_default();
-                let data = self.stats_service.export_history(&parsed.format).await?;
+                let normalized_fmt = parsed.format.trim().to_lowercase();
+                let data = self.stats_service.export_history(&normalized_fmt).await?;
                 self.send_to(
                     SERVER_EVENT_STATS_EXPORT_DATA,
                     json!({
-                        "format": parsed.format,
+                        "format": if normalized_fmt.is_empty() { "json" } else { normalized_fmt.as_str() },
                         "data": data
                     }),
                     req_id,

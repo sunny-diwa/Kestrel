@@ -18,7 +18,7 @@ use kestrel::runner::{get_session_dir, unregister_reboot_task, PhaseJournal};
 use kestrel::llm_factory::{
     arun_smoke_test, load_dotenv_if_present, resolve_groq_base_url, resolve_groq_model,
 };
-use kestrel::server::FixAIServer;
+use kestrel::server::KestrelServer;
 use kestrel::state::TroubleshooterState;
 use kestrel::stats::{
     JsonlFileAlarmSink, StatsConfig, StatsService, TracingAlarmSink, WebhookAlarmSink,
@@ -163,13 +163,21 @@ fn is_pid_alive(pid: u32) -> bool {
     rc != WAIT_OBJECT_0
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
 }
 
 async fn run_mock_diagnostic(
@@ -350,7 +358,16 @@ async fn async_main(cli: Cli) -> Result<()> {
         )
         .init();
 
-    kestrel::langsmith::init_langsmith_from_env(is_dev);
+    let read_only_cli = cli.eval_recent
+        || cli.memory_list
+        || cli.status_line
+        || cli.stats_once
+        || cli.stats_alarms_list
+        || cli.stats_summary
+        || cli.stats_export.is_some();
+    if !read_only_cli {
+        kestrel::langsmith::init_langsmith_from_env(is_dev);
+    }
 
     let db_path = cli.db_path.unwrap_or_else(|| {
         if cli.mock_issue.is_some() {
@@ -562,7 +579,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             job
         };
 
-        let server = Arc::new(FixAIServer::new(
+        let server = Arc::new(KestrelServer::new(
             Some(db_path),
             None,
             "127.0.0.1".to_string(),
@@ -577,6 +594,28 @@ async fn async_main(cli: Cli) -> Result<()> {
 
         let srv_watch = Arc::clone(&server);
         let parent_pid = cli.parent_pid;
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+            _ = async move {
+                loop {
+                    if srv_watch.is_shutdown_requested() {
+                        break;
+                    }
+                    if let Some(pid) = parent_pid {
+                        if !is_pid_alive(pid) {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } => {}
+        }
+        #[cfg(not(unix))]
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = async move {
@@ -614,5 +653,6 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
 
     println!("Kestrel Rust engine initialized. Pass --server for WebSocket IPC or --mock-issue for CLI diagnostics.");
+    kestrel::langsmith::shutdown_global_tracer().await;
     Ok(())
 }

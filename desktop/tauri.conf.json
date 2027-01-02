@@ -25,7 +25,7 @@
       "tooltip": "Kestrel — System Stats & Diagnostics"
     },
     "security": {
-      "csp": "default-src 'self'; connect-src ws://127.0.0.1:* wss://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src ws://127.0.0.1:* wss://127.0.0.1:* ws://localhost:* wss://localhost:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
     }
   },
   "bundle": {

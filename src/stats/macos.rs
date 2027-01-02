@@ -229,7 +229,9 @@ pub fn parse_sysctl_swap(raw: &str) -> (u64, u64) {
             .split_whitespace()
             .next()
             .unwrap_or("");
-        let (num_str, mult) = if let Some(s) = token.strip_suffix('G') {
+        let (num_str, mult) = if let Some(s) = token.strip_suffix('T') {
+            (s, 1024.0 * 1024.0 * 1024.0 * 1024.0)
+        } else if let Some(s) = token.strip_suffix('G') {
             (s, 1024.0 * 1024.0 * 1024.0)
         } else if let Some(s) = token.strip_suffix('M') {
             (s, 1024.0 * 1024.0)
@@ -313,10 +315,14 @@ pub fn parse_netstat_ibn(raw: &str) -> (Vec<NetworkInterfaceStats>, u64, u64) {
         if name.starts_with("lo") {
             continue;
         }
-        // Standard macOS `netstat -ibn` link row:
-        // Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
-        let ibytes = cols.get(6).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let obytes = cols.get(9).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        // Standard macOS `netstat -ibn` link row has 11 cols when a MAC Address is present:
+        //   Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        // Interfaces without a link-layer address (utun*, gif*, stf*) omit Address (10 cols):
+        //   Name Mtu Network Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        let has_addr = cols.len() >= 11 || cols[3].contains(':') || cols[3].contains('-');
+        let (ib_idx, ob_idx) = if has_addr { (6, 9) } else { (5, 8) };
+        let ibytes = cols.get(ib_idx).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let obytes = cols.get(ob_idx).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         if ibytes == 0 && obytes == 0 {
             continue;
         }
