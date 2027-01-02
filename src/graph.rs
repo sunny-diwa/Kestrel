@@ -526,7 +526,7 @@ impl GraphRunner {
             std::sync::Arc::clone(&budget),
             self.run_inner(initial_state, thread_id, deps, recursion_limit),
         );
-        struct StopResetGuard<'a>(&'a GraphStopSignal);
+        struct StopResetGuard<'a>(&'a StopSignal);
         impl Drop for StopResetGuard<'_> {
             fn drop(&mut self) {
                 self.0.set_running(false);
