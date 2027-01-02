@@ -328,11 +328,58 @@ fn deterministic_explanation(script: &str, node: &str, is_read_only: bool) -> (S
     (explanation, effects)
 }
 
-/// Evaluate a PowerShell command through all 4 conservative security gates.
+/// Evaluate a PowerShell/bash command through all 4 conservative security gates.
 ///
 /// Never trusts the generator LLM's claim: performs static checks + an independent
 /// second-pass LLM verification chat (strictly WITHOUT `user_steering_notes`).
 pub async fn verify_and_explain_command(
+    script: &str,
+    node: &str,
+    approval_mode: ApprovalMode,
+    llm: Option<&dyn ChatClient>,
+    mock_mode: bool,
+) -> CommandGateAssessment {
+    let run_handle = crate::langsmith::start_global_run(
+        "command_gate.verify",
+        crate::langsmith::RunType::Chain,
+        serde_json::json!({
+            "node": node,
+            "approval_mode": approval_mode.as_str(),
+            "script": script,
+        }),
+        None,
+        vec!["kestrel".to_string(), "security".to_string(), "command-gate".to_string()],
+        serde_json::json!({
+            "node": node,
+            "mock_mode": mock_mode,
+        }),
+    );
+    let assessment = if let Some(ref rh) = run_handle {
+        crate::langsmith::with_run_context(
+            rh.context(),
+            verify_and_explain_command_inner(script, node, approval_mode, llm, mock_mode),
+        )
+        .await
+    } else {
+        verify_and_explain_command_inner(script, node, approval_mode, llm, mock_mode).await
+    };
+    if let Some(rh) = run_handle {
+        rh.finish_ok(
+            serde_json::json!({
+                "command_kind": assessment.command_kind.as_str(),
+                "verdict": assessment.second_pass_verdict.as_str(),
+                "risk_level": assessment.risk_level,
+                "opens_external_surface": assessment.opens_external_surface,
+                "blocked": assessment.blocked,
+                "requires_approval": assessment.requires_approval,
+            }),
+            None,
+        );
+    }
+    assessment
+}
+
+async fn verify_and_explain_command_inner(
     script: &str,
     node: &str,
     approval_mode: ApprovalMode,

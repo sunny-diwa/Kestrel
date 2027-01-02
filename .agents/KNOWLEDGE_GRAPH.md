@@ -16,6 +16,9 @@ flowchart TD
     Server --> Graph["src/graph.rs (GraphRunner)"]
     Server --> StatsSvc
     Server --> LLM["src/llm_factory.rs (HttpChatClient)"]
+    LLM --> LangSmith["src/langsmith.rs (Opt-in POST /runs/batch Tracer)"]
+    Graph --> LangSmith
+    Gate --> LangSmith
     Server --> Llama["src/llama_manager.rs"]
     Server --> Models["src/models_dev_manager.rs"]
     Server --> Manifest["src/offline_manifest_verifier.rs"]
