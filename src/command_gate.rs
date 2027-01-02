@@ -420,7 +420,7 @@ async fn verify_and_explain_command_inner(
 
     // Gate 3: Independent second-pass LLM chat (paranoid verification + plain-English explanation + exposure plan).
     let mut second_pass_checked = false;
-    let mut second_pass_verdict;
+    let second_pass_verdict;
     let mut second_pass_concerns = Vec::new();
     let mut explanation = String::new();
     let mut explanation_source = String::new();
@@ -431,18 +431,8 @@ async fn verify_and_explain_command_inner(
     let mut why_no_safer_alternative = String::new();
     let mut exposure_scope = String::new();
     let mut reclose_commands = Vec::new();
-    let mut risk_level = if static_exposure.opens_external_surface {
-        "critical".to_string()
-    } else if static_check.is_read_only {
-        "low".to_string()
-    } else {
-        "medium".to_string()
-    };
-    let mut effective_kind = if static_check.is_read_only && !static_exposure.opens_external_surface {
-        CommandKind::Read
-    } else {
-        CommandKind::Write
-    };
+    let risk_level;
+    let effective_kind;
 
     if let (Some(client), false) = (llm, mock_mode) {
         second_pass_checked = true;

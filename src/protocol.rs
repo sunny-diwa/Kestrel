@@ -401,6 +401,8 @@ pub const SERVER_EVENT_COMPACTION_DATA: &str = "compaction_data";
 pub const SERVER_EVENT_EVAL_RESULTS_DATA: &str = "eval_results_data";
 pub const SERVER_EVENT_AGENT_MEMORY_DATA: &str = "agent_memory_data";
 pub const SERVER_EVENT_FEEDBACK_ACK: &str = "feedback_ack";
+pub const SERVER_EVENT_LLM_TOKEN: &str = "llm_token";
+pub const SERVER_EVENT_COMMAND_OUTPUT_CHUNK: &str = "command_output_chunk";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {

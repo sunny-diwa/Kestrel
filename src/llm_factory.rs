@@ -122,6 +122,26 @@ pub struct SmokeTestResult {
     pub error: Option<String>,
 }
 
+/// Optional callback invoked with incremental text deltas during SSE token streaming.
+pub type TokenStreamCallback = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+/// Parse a single OpenAI-compatible Server-Sent Events line (`data: {...}`) into a text delta.
+pub fn parse_sse_delta_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let val: Value = serde_json::from_str(payload).ok()?;
+    val.get("choices")?
+        .get(0)?
+        .get("delta")?
+        .get("content")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
 /// Abstract chat completion interface allowing real HTTP providers and deterministic mocks.
 #[async_trait]
 pub trait ChatClient: Send + Sync {
@@ -131,6 +151,23 @@ pub trait ChatClient: Send + Sync {
         user_prompt: &str,
         max_tokens: Option<u32>,
     ) -> Result<String>;
+
+    /// Stream incremental text deltas via `on_token`, falling back to `complete_text` by default.
+    async fn complete_text_stream(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: Option<u32>,
+        on_token: TokenStreamCallback,
+    ) -> Result<String> {
+        let full = self
+            .complete_text(system_prompt, user_prompt, max_tokens)
+            .await?;
+        if !full.is_empty() {
+            on_token(full.clone());
+        }
+        Ok(full)
+    }
 
     async fn complete_json(
         &self,
@@ -444,6 +481,63 @@ impl HttpChatClient {
         Ok((text, usage))
     }
 
+    async fn call_openai_compatible_stream(
+        &self,
+        base_url: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: Option<u32>,
+        on_token: &TokenStreamCallback,
+    ) -> Result<String> {
+        let mut messages = Vec::new();
+        if !system_prompt.is_empty() {
+            messages.push(json!({"role": "system", "content": system_prompt}));
+        }
+        messages.push(json!({"role": "user", "content": user_prompt}));
+
+        let mut body = json!({
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": self.temperature,
+            "stream": true,
+        });
+        if let Some(limit) = max_tokens {
+            if !self.thinking_enabled {
+                body["max_tokens"] = json!(limit);
+            }
+        }
+
+        let mut resp = self
+            .client
+            .post(format!("{base_url}/chat/completions"))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let mut acc = String::new();
+        let mut buf = String::new();
+        while let Some(chunk) = resp.chunk().await? {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].to_string();
+                buf.drain(..=pos);
+                if let Some(delta) = parse_sse_delta_line(&line) {
+                    acc.push_str(&delta);
+                    on_token(delta);
+                }
+            }
+        }
+        if !buf.trim().is_empty() {
+            if let Some(delta) = parse_sse_delta_line(&buf) {
+                acc.push_str(&delta);
+                on_token(delta);
+            }
+        }
+        Ok(acc)
+    }
+
     async fn call_google(
         &self,
         system_prompt: &str,
@@ -670,6 +764,45 @@ impl ChatClient for HttpChatClient {
     ) -> Result<String> {
         self.invoke_traced(system_prompt, user_prompt, max_tokens, false)
             .await
+    }
+
+    async fn complete_text_stream(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: Option<u32>,
+        on_token: TokenStreamCallback,
+    ) -> Result<String> {
+        if let Some(reason) = crate::agent_memory::check_global_budget_exceeded() {
+            bail!("{reason}");
+        }
+        match &self.kind {
+            ProviderKind::OpenAICompatible { base_url } => {
+                let text = self
+                    .call_openai_compatible_stream(
+                        base_url,
+                        system_prompt,
+                        user_prompt,
+                        max_tokens,
+                        &on_token,
+                    )
+                    .await?;
+                crate::agent_memory::record_global_llm_usage(
+                    system_prompt.len() + user_prompt.len(),
+                    text.len(),
+                );
+                Ok(text)
+            }
+            _ => {
+                let full = self
+                    .invoke_traced(system_prompt, user_prompt, max_tokens, false)
+                    .await?;
+                if !full.is_empty() {
+                    on_token(full.clone());
+                }
+                Ok(full)
+            }
+        }
     }
 
     async fn complete_json(

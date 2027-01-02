@@ -114,6 +114,26 @@ struct Cli {
     /// Plan-only mode: run diagnostics, scripts, rollback & 2nd-pass review without executing repairs.
     #[arg(long = "dry-run")]
     dry_run: bool,
+
+    /// Print a single compact status-bar line for Waybar/Polybar/SketchyBar/tray tooltips and exit.
+    #[arg(long = "status-line")]
+    status_line: bool,
+
+    /// Run a single golden-eval health check, persist scores, and exit non-zero on drift.
+    #[arg(long = "health-check-once")]
+    health_check_once: bool,
+
+    /// Periodically run golden-eval health checks every N seconds and emit drift alarms.
+    #[arg(long = "health-watch")]
+    health_watch: Option<u64>,
+
+    /// Path to golden evaluation dataset JSON used by --health-check-once / --health-watch.
+    #[arg(long = "health-eval-file", default_value = "config/evals.golden.json")]
+    health_eval_file: PathBuf,
+
+    /// Minimum acceptable mean evaluator score (0.0..=1.0) before firing a health drift alarm.
+    #[arg(long = "health-min-score", default_value_t = 0.75)]
+    health_min_score: f64,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -374,6 +394,74 @@ async fn main() -> Result<()> {
     if cli.memory_list {
         let rows = db_mgr.list_agent_memory(None, None, 100)?;
         println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
+    if cli.status_line {
+        let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
+        let _ = stats_svc.snapshot_now(false).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (snap, events) = stats_svc.snapshot_now(false).await;
+        let status = if events.is_empty() {
+            "OK".to_string()
+        } else {
+            format!("{} ALARM", events.len())
+        };
+        println!(
+            "CPU {:.0}% | RAM {:.0}% | {}",
+            snap.cpu.total_usage_pct, snap.memory.usage_pct, status
+        );
+        return Ok(());
+    }
+
+    if cli.health_check_once {
+        let outcome = kestrel::stats::run_health_check_once(
+            &cli.health_eval_file,
+            cli.health_min_score,
+            Some(&db_mgr),
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        kestrel::langsmith::shutdown_global_tracer().await;
+        if !outcome.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(secs) = cli.health_watch {
+        let interval = Duration::from_secs(secs.max(10));
+        let webhook_sink = cli
+            .stats_webhook
+            .as_ref()
+            .map(|u| WebhookAlarmSink::new(u.clone(), Duration::from_secs(5)));
+        let log_sink =
+            JsonlFileAlarmSink::new(get_app_data_dir().join("logs").join("health_alarms.jsonl"));
+        use kestrel::stats::AlarmSink;
+        loop {
+            let outcome = kestrel::stats::run_health_check_once(
+                &cli.health_eval_file,
+                cli.health_min_score,
+                Some(&db_mgr),
+            )
+            .await?;
+            println!(
+                "[HealthCheck] ok={} passed={}/{} mean={:.3}",
+                outcome.ok, outcome.passed_cases, outcome.total_cases, outcome.mean_score
+            );
+            if let Some(ref alarm) = outcome.alarm {
+                TracingAlarmSink.notify(alarm).await;
+                log_sink.notify(alarm).await;
+                if let Some(ref wh) = webhook_sink {
+                    wh.notify(alarm).await;
+                }
+            }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+        kestrel::langsmith::shutdown_global_tracer().await;
         return Ok(());
     }
 
