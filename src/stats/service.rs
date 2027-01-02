@@ -148,9 +148,14 @@ impl StatsService {
                         };
 
                         if let Some(ref db_mgr) = db {
-                            for ev in &events {
-                                let _ = db_mgr.record_alarm_event(ev);
-                            }
+                            let db_c = db_mgr.clone();
+                            let evs_c = events.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for ev in &evs_c {
+                                    let _ = db_c.record_alarm_event(ev);
+                                }
+                            })
+                            .await;
                         }
 
                         if !events.is_empty() {
@@ -192,9 +197,14 @@ impl StatsService {
             (s, evs)
         };
         if let Some(ref db) = self.db_manager {
-            for ev in &events {
-                let _ = db.record_alarm_event(ev);
-            }
+            let db_c = db.clone();
+            let evs_c = events.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for ev in &evs_c {
+                    let _ = db_c.record_alarm_event(ev);
+                }
+            })
+            .await;
         }
         if !events.is_empty() {
             let disp = self.dispatcher.lock().await.clone();
@@ -218,7 +228,9 @@ impl StatsService {
     pub async fn upsert_alarm_rule(&self, rule: AlarmRule) -> anyhow::Result<()> {
         rule.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(ref db) = self.db_manager {
-            db.upsert_alarm_rule(&rule)?;
+            let db_c = db.clone();
+            let rule_c = rule.clone();
+            tokio::task::spawn_blocking(move || db_c.upsert_alarm_rule(&rule_c)).await??;
         }
         self.inner.lock().await.engine.upsert_rule(rule);
         Ok(())
@@ -226,7 +238,9 @@ impl StatsService {
 
     pub async fn delete_alarm_rule(&self, rule_id: &str) -> anyhow::Result<bool> {
         if let Some(ref db) = self.db_manager {
-            let _ = db.delete_alarm_rule(rule_id)?;
+            let db_c = db.clone();
+            let id_c = rule_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || db_c.delete_alarm_rule(&id_c)).await??;
         }
         Ok(self.inner.lock().await.engine.remove_rule(rule_id))
     }
@@ -288,7 +302,8 @@ impl StatsService {
         let samples: Vec<StatsSnapshot> = self.inner.lock().await.history.iter().cloned().collect();
         match format.trim().to_lowercase().as_str() {
             "csv" => Ok(export_history_csv(&samples)),
-            _ => export_history_json(&samples),
+            "json" | "" => export_history_json(&samples),
+            other => anyhow::bail!("Unsupported export format '{other}'; expected 'json' or 'csv'."),
         }
     }
 }

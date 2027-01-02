@@ -410,6 +410,7 @@ pub fn node_display_name(node: &str) -> &str {
         "intake" => "Problem Analysis & System Facts",
         "initiator" => "Diagnostic Planning",
         "Evidence_SubGraph" => "System Evidence Collection",
+        "run_evidence_code" => "Read-Only Evidence Check",
         "web_search" => "Web Knowledge Lookup",
         "hypothesis_generation" => "Hypothesis Generation",
         "hypothesis_limit_hit" => "Hypothesis Limit Reached",

@@ -36,10 +36,12 @@ pub type RunnerEventCallback =
 /// Final or paused outcome returned by `GraphRunner::run`.
 #[derive(Debug, Clone)]
 pub struct RunnerOutcome {
-    pub status: String, // "completed" | "paused" | "reboot_requested" | "failed"
+    pub status: String, // "completed" | "paused" | "reboot_requested" | "recursion_limit" | "failed"
     pub paused_node: Option<String>,
     pub final_state: TroubleshooterState,
     pub visited_nodes: Vec<String>,
+    pub trace_id: Option<String>,
+    pub eval_report: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -524,16 +526,24 @@ impl GraphRunner {
             std::sync::Arc::clone(&budget),
             self.run_inner(initial_state, thread_id, deps, recursion_limit),
         );
-        let result = if let Some(ref rr) = root_run {
+        struct StopResetGuard<'a>(&'a GraphStopSignal);
+        impl Drop for StopResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_running(false);
+            }
+        }
+        let _stop_guard = StopResetGuard(&self.stop_signal);
+
+        let mut result = if let Some(ref rr) = root_run {
             crate::langsmith::with_run_context(rr.context(), inner_fut).await
         } else {
             inner_fut.await
         };
-        if let Ok(ref outcome) = result {
+        if let Ok(ref mut outcome) = result {
             let open_exposures = self
                 .db_manager
                 .as_ref()
-                .and_then(|db| db.list_open_exposures(true).ok())
+                .and_then(|db| db.list_open_exposures_for_thread(thread_id, true).ok())
                 .map(|rows| rows.len())
                 .unwrap_or(0);
             let eval_report = crate::evaluators::evaluate_session(
@@ -546,6 +556,18 @@ impl GraphRunner {
             );
             crate::evaluators::persist_and_publish_evals(&eval_report, self.db_manager.as_ref())
                 .await;
+            outcome.trace_id = trace_id.clone();
+            outcome.eval_report = serde_json::to_value(&eval_report).ok();
+            self.emit(
+                "eval_results_data",
+                json!({
+                    "thread_id": thread_id,
+                    "trace_id": trace_id,
+                    "report": outcome.eval_report,
+                    "langsmith_active": crate::langsmith::global_tracer().is_some()
+                }),
+            )
+            .await;
             if let Some(ref db) = self.db_manager {
                 if outcome.status != "paused" {
                     crate::agent_memory::AgentMemoryStore::new().record_session_outcome(
@@ -572,7 +594,6 @@ impl GraphRunner {
             rr.finish_err(&e.to_string(), None);
         }
         crate::langsmith::flush_global_tracer().await;
-        self.stop_signal.set_running(false);
         result
     }
 
@@ -630,6 +651,8 @@ impl GraphRunner {
                     paused_node: Some(current_node),
                     final_state: state,
                     visited_nodes,
+                    trace_id: None,
+                    eval_report: None,
                 });
             }
 
@@ -654,6 +677,8 @@ impl GraphRunner {
                     paused_node: Some(current_node),
                     final_state: state,
                     visited_nodes,
+                    trace_id: None,
+                    eval_report: None,
                 });
             }
 
@@ -682,6 +707,8 @@ impl GraphRunner {
                         paused_node: Some("evidence_output_to_llm".to_string()),
                         final_state: state,
                         visited_nodes,
+                        trace_id: None,
+                        eval_report: None,
                     });
                 }
                 current_node = next_node;
@@ -779,6 +806,8 @@ impl GraphRunner {
                     paused_node: Some(node_name),
                     final_state: state,
                     visited_nodes,
+                    trace_id: None,
+                    eval_report: None,
                 });
             }
 
@@ -851,17 +880,26 @@ impl GraphRunner {
                     paused_node: Some(pnode),
                     final_state: state,
                     visited_nodes,
+                    trace_id: None,
+                    eval_report: None,
                 });
             }
 
             current_node = next_node.to_string();
         }
 
+        let final_status = if current_node == "END" {
+            "completed"
+        } else {
+            "recursion_limit"
+        };
         Ok(RunnerOutcome {
-            status: "completed".to_string(),
+            status: final_status.to_string(),
             paused_node: None,
             final_state: state,
             visited_nodes,
+            trace_id: None,
+            eval_report: None,
         })
     }
 }

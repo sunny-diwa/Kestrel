@@ -1106,6 +1106,47 @@ impl DatabaseManager {
         Ok(n > 0)
     }
 
+    pub fn list_open_exposures_for_thread(
+        &self,
+        thread_id: &str,
+        only_open: bool,
+    ) -> Result<Vec<crate::command_gate::OpenExposureRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = if only_open {
+            "SELECT exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
+                    reclose_commands_json, status, notes, created_at_ms, closed_at_ms
+             FROM open_exposures WHERE thread_id = ?1 AND status = 'open'
+             ORDER BY created_at_ms DESC LIMIT 100;"
+        } else {
+            "SELECT exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
+                    reclose_commands_json, status, notes, created_at_ms, closed_at_ms
+             FROM open_exposures WHERE thread_id = ?1
+             ORDER BY created_at_ms DESC LIMIT 100;"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                let raw_json: String = r.get(6)?;
+                let reclose_commands: Vec<String> =
+                    serde_json::from_str(&raw_json).unwrap_or_default();
+                Ok(crate::command_gate::OpenExposureRecord {
+                    exposure_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    node: r.get(2)?,
+                    command: r.get(3)?,
+                    exposure_scope: r.get(4)?,
+                    why_no_safer_alternative: r.get(5)?,
+                    reclose_commands,
+                    status: r.get(7)?,
+                    notes: r.get(8)?,
+                    created_at_ms: r.get(9)?,
+                    closed_at_ms: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_open_exposures(
         &self,
         only_open: bool,
