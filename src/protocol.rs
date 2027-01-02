@@ -93,6 +93,13 @@ pub const CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE: &str = "command_approval_respo
 pub const CLIENT_EVENT_GET_APPROVAL_HISTORY: &str = "get_approval_history";
 pub const CLIENT_EVENT_GET_OPEN_EXPOSURES: &str = "get_open_exposures";
 pub const CLIENT_EVENT_CLOSE_EXPOSURE: &str = "close_exposure";
+pub const CLIENT_EVENT_COMPACT_MEMORY: &str = "compact_memory";
+pub const CLIENT_EVENT_GET_COMPACTION: &str = "get_compaction";
+pub const CLIENT_EVENT_GET_EVAL_RESULTS: &str = "get_eval_results";
+pub const CLIENT_EVENT_RUN_JUDGE_EVAL: &str = "run_judge_eval";
+pub const CLIENT_EVENT_GET_AGENT_MEMORY: &str = "get_agent_memory";
+pub const CLIENT_EVENT_DELETE_AGENT_MEMORY: &str = "delete_agent_memory";
+pub const CLIENT_EVENT_SUBMIT_USER_FEEDBACK: &str = "submit_user_feedback";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartPayload {
@@ -298,6 +305,57 @@ fn default_true_flag() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CompactMemoryPayload {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub problem_hint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GetCompactionPayload {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GetEvalResultsPayload {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default = "default_alarm_history_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunJudgeEvalPayload {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GetAgentMemoryPayload {
+    #[serde(default)]
+    pub os_name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default = "default_alarm_history_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeleteAgentMemoryPayload {
+    pub memory_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubmitUserFeedbackPayload {
+    pub thread_id: String,
+    pub score: f64, // 0.0 (thumbs down) .. 1.0 (thumbs up)
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Server -> Client Event Names
 // ---------------------------------------------------------------------------
@@ -339,6 +397,10 @@ pub const SERVER_EVENT_STATS_DIAGNOSTICS_CONTEXT_DATA: &str = "stats_diagnostics
 pub const SERVER_EVENT_COMMAND_APPROVAL_REQUEST: &str = "command_approval_request";
 pub const SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA: &str = "command_approval_history_data";
 pub const SERVER_EVENT_OPEN_EXPOSURES_DATA: &str = "open_exposures_data";
+pub const SERVER_EVENT_COMPACTION_DATA: &str = "compaction_data";
+pub const SERVER_EVENT_EVAL_RESULTS_DATA: &str = "eval_results_data";
+pub const SERVER_EVENT_AGENT_MEMORY_DATA: &str = "agent_memory_data";
+pub const SERVER_EVENT_FEEDBACK_ACK: &str = "feedback_ack";
 
 /// Map internal workflow node names to human-friendly UI display names.
 pub fn node_display_name(node: &str) -> &str {

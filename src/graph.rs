@@ -517,15 +517,17 @@ impl GraphRunner {
         let trace_id = root_run
             .as_ref()
             .map(|rr| rr.context().trace_id.to_string());
+        let budget = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::agent_memory::RunBudget::default(),
+        ));
+        let inner_fut = crate::agent_memory::with_run_budget(
+            std::sync::Arc::clone(&budget),
+            self.run_inner(initial_state, thread_id, deps, recursion_limit),
+        );
         let result = if let Some(ref rr) = root_run {
-            crate::langsmith::with_run_context(
-                rr.context(),
-                self.run_inner(initial_state, thread_id, deps, recursion_limit),
-            )
-            .await
+            crate::langsmith::with_run_context(rr.context(), inner_fut).await
         } else {
-            self.run_inner(initial_state, thread_id, deps, recursion_limit)
-                .await
+            inner_fut.await
         };
         if let Ok(ref outcome) = result {
             let open_exposures = self
@@ -604,12 +606,11 @@ impl GraphRunner {
         let mut visited_nodes = Vec::new();
         let mut steps = 0usize;
         let mut loop_guard = crate::agent_memory::LoopGuard::default();
-        let budget = crate::agent_memory::RunBudget::default();
 
         while current_node != "END" && steps < recursion_limit {
             steps += 1;
 
-            if let Some(budget_reason) = budget.check_exceeded() {
+            if let Some(budget_reason) = crate::agent_memory::check_global_budget_exceeded() {
                 if let Some(db) = &self.db_manager {
                     let _ = db.save_checkpoint(thread_id, &state, Some(&current_node));
                     let _ = db.update_session_status(thread_id, "paused", None, None);

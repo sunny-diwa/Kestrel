@@ -59,28 +59,33 @@ use crate::protocol::{
     WSEnvelope, YesReplyPayload, CLIENT_EVENT_CATALOG_FETCH,
     CLIENT_EVENT_CHECK_OFFLINE_MODEL_UPDATE, CLIENT_EVENT_CLOSE_CHECK,
     CLIENT_EVENT_CLOSE_EXPOSURE, CLIENT_EVENT_COMMAND_APPROVAL_RESPONSE,
+    CLIENT_EVENT_COMPACT_MEMORY, CLIENT_EVENT_DELETE_AGENT_MEMORY,
     CLIENT_EVENT_DELETE_API_KEY, CLIENT_EVENT_DELETE_SESSION,
     CLIENT_EVENT_DETECT_EXTERNAL_SERVERS, CLIENT_EVENT_DOWNLOAD_OFFLINE_ASSETS,
-    CLIENT_EVENT_GET_APPROVAL_HISTORY, CLIENT_EVENT_GET_OPEN_EXPOSURES,
-    CLIENT_EVENT_GET_SETTINGS, CLIENT_EVENT_HARDWARE_QUERY,
-    CLIENT_EVENT_INTAKE_CHAT, CLIENT_EVENT_LIST_SESSIONS, CLIENT_EVENT_LOAD_SESSION,
-    CLIENT_EVENT_NO_REPLY, CLIENT_EVENT_PROBLEM_NOT_SOLVED, CLIENT_EVENT_PROBLEM_SOLVED,
-    CLIENT_EVENT_RECONCILE_SESSION, CLIENT_EVENT_RESUME_WITHOUT_CHANGES,
-    CLIENT_EVENT_RESUME_WITH_CHANGES, CLIENT_EVENT_SAVE_ONBOARDING_CONFIG,
+    CLIENT_EVENT_GET_AGENT_MEMORY, CLIENT_EVENT_GET_APPROVAL_HISTORY,
+    CLIENT_EVENT_GET_COMPACTION, CLIENT_EVENT_GET_EVAL_RESULTS,
+    CLIENT_EVENT_GET_OPEN_EXPOSURES, CLIENT_EVENT_GET_SETTINGS,
+    CLIENT_EVENT_HARDWARE_QUERY, CLIENT_EVENT_INTAKE_CHAT, CLIENT_EVENT_LIST_SESSIONS,
+    CLIENT_EVENT_LOAD_SESSION, CLIENT_EVENT_NO_REPLY, CLIENT_EVENT_PROBLEM_NOT_SOLVED,
+    CLIENT_EVENT_PROBLEM_SOLVED, CLIENT_EVENT_RECONCILE_SESSION,
+    CLIENT_EVENT_RESUME_WITHOUT_CHANGES, CLIENT_EVENT_RESUME_WITH_CHANGES,
+    CLIENT_EVENT_RUN_JUDGE_EVAL, CLIENT_EVENT_SAVE_ONBOARDING_CONFIG,
     CLIENT_EVENT_SAVE_WEB_SEARCH_SETTINGS, CLIENT_EVENT_SET_APPROVAL_MODE,
-    CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN,
-    CLIENT_EVENT_SMOKE_TEST, CLIENT_EVENT_START, CLIENT_EVENT_STATS_DELETE_ALARM,
+    CLIENT_EVENT_SET_THEME, CLIENT_EVENT_SHUTDOWN, CLIENT_EVENT_SMOKE_TEST,
+    CLIENT_EVENT_START, CLIENT_EVENT_STATS_DELETE_ALARM,
     CLIENT_EVENT_STATS_DIAGNOSTICS_CONTEXT, CLIENT_EVENT_STATS_EXPORT,
     CLIENT_EVENT_STATS_GET_ALARMS, CLIENT_EVENT_STATS_GET_ALARM_HISTORY,
     CLIENT_EVENT_STATS_HISTORY, CLIENT_EVENT_STATS_RESET_ALARMS, CLIENT_EVENT_STATS_SET_ALARM,
     CLIENT_EVENT_STATS_SET_ALARM_ENABLED, CLIENT_EVENT_STATS_SNAPSHOT,
     CLIENT_EVENT_STATS_SUBSCRIBE, CLIENT_EVENT_STATS_SUMMARY, CLIENT_EVENT_STATS_UNSUBSCRIBE,
-    CLIENT_EVENT_STOP, CLIENT_EVENT_SYNC_SESSION_STATE, CLIENT_EVENT_UPGRADE_OFFLINE_MODEL,
-    CLIENT_EVENT_USER_MESSAGE, CLIENT_EVENT_YES_REPLY, SERVER_EVENT_AGENT_QUESTION,
-    SERVER_EVENT_CATALOG_DATA, SERVER_EVENT_CHAT_REPLY, SERVER_EVENT_CLOSE_STATUS,
-    SERVER_EVENT_CLOSE_WARNING, SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA,
-    SERVER_EVENT_COMMAND_APPROVAL_REQUEST, SERVER_EVENT_ERROR, SERVER_EVENT_EVIDENCE_UPDATE,
-    SERVER_EVENT_EXTERNAL_SERVERS, SERVER_EVENT_HARDWARE_INFO, SERVER_EVENT_HYPOTHESIS_UPDATE,
+    CLIENT_EVENT_STOP, CLIENT_EVENT_SUBMIT_USER_FEEDBACK, CLIENT_EVENT_SYNC_SESSION_STATE,
+    CLIENT_EVENT_UPGRADE_OFFLINE_MODEL, CLIENT_EVENT_USER_MESSAGE, CLIENT_EVENT_YES_REPLY,
+    SERVER_EVENT_AGENT_MEMORY_DATA, SERVER_EVENT_AGENT_QUESTION, SERVER_EVENT_CATALOG_DATA,
+    SERVER_EVENT_CHAT_REPLY, SERVER_EVENT_CLOSE_STATUS, SERVER_EVENT_CLOSE_WARNING,
+    SERVER_EVENT_COMMAND_APPROVAL_HISTORY_DATA, SERVER_EVENT_COMMAND_APPROVAL_REQUEST,
+    SERVER_EVENT_COMPACTION_DATA, SERVER_EVENT_ERROR, SERVER_EVENT_EVAL_RESULTS_DATA,
+    SERVER_EVENT_EVIDENCE_UPDATE, SERVER_EVENT_EXTERNAL_SERVERS, SERVER_EVENT_FEEDBACK_ACK,
+    SERVER_EVENT_HARDWARE_INFO, SERVER_EVENT_HYPOTHESIS_UPDATE,
     SERVER_EVENT_NODE_COMPLETE, SERVER_EVENT_NODE_START, SERVER_EVENT_OFFLINE_DOWNLOAD_PROGRESS,
     SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT, SERVER_EVENT_OFFLINE_MODEL_UPDATE_STATUS,
     SERVER_EVENT_OPEN_EXPOSURES_DATA, SERVER_EVENT_PAUSED, SERVER_EVENT_REBOOT_REQUIRED, SERVER_EVENT_RESUMED,
@@ -2656,7 +2661,7 @@ impl FixAIServer {
                         req_id,
                         Some(client_id),
                     );
-                    return;
+                    return Ok(());
                 };
                 let reclose_script = record.reclose_commands.join("\n");
                 if reclose_script.trim().is_empty() {
@@ -2666,7 +2671,7 @@ impl FixAIServer {
                         req_id,
                         Some(client_id),
                     );
-                    return;
+                    return Ok(());
                 }
                 let gate_opt = self.approval_gate.lock().await.clone();
                 let deps = self.state.lock().await.runtime_deps.clone();
@@ -2687,7 +2692,7 @@ impl FixAIServer {
                             req_id,
                             Some(client_id),
                         );
-                        return;
+                        return Ok(());
                     }
                     gate.request_approval(&record.thread_id, assessment)
                         .await
@@ -2702,7 +2707,7 @@ impl FixAIServer {
                         req_id,
                         Some(client_id),
                     );
-                    return;
+                    return Ok(());
                 }
                 let res = crate::runner::run_phase_with_watchdog(
                     crate::runner::build_shell_command(&reclose_script),
@@ -2748,6 +2753,215 @@ impl FixAIServer {
                     json!({"exposures": list}),
                     req_id,
                     None,
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_COMPACT_MEMORY => {
+                let parsed: crate::protocol::CompactMemoryPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let active_tid = {
+                    let st = self.state.lock().await;
+                    parsed
+                        .thread_id
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| st.active_thread_id.clone())
+                        .or_else(|| st.intake_thread_id.clone())
+                };
+                let Some(tid) = active_tid else {
+                    self.send_to(
+                        SERVER_EVENT_COMPACTION_DATA,
+                        json!({"thread_id": Value::Null, "compaction": Value::Null, "did_compact": false}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return Ok(());
+                };
+                let handler = self.build_conversation_handler().await;
+                let win = handler.compact_now(&tid, &parsed.problem_hint).await?;
+                self.send_to(
+                    SERVER_EVENT_COMPACTION_DATA,
+                    json!({
+                        "thread_id": tid,
+                        "compaction": win.as_ref().and_then(|w| w.compaction.clone()),
+                        "did_compact": win.as_ref().map(|w| w.did_compact).unwrap_or(false),
+                        "estimated_tokens": win.as_ref().map(|w| w.estimated_tokens).unwrap_or(0),
+                    }),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_GET_COMPACTION => {
+                let parsed: crate::protocol::GetCompactionPayload =
+                    serde_json::from_value(payload)?;
+                let compaction = self
+                    .db_manager
+                    .get_conversation_compaction(&parsed.thread_id)?
+                    .and_then(|(_, raw, _)| serde_json::from_str::<Value>(&raw).ok());
+                self.send_to(
+                    SERVER_EVENT_COMPACTION_DATA,
+                    json!({
+                        "thread_id": parsed.thread_id,
+                        "compaction": compaction,
+                        "did_compact": false,
+                    }),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_GET_EVAL_RESULTS => {
+                let parsed: crate::protocol::GetEvalResultsPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let results = self
+                    .db_manager
+                    .list_eval_results(parsed.thread_id.as_deref(), parsed.limit)?;
+                self.send_to(
+                    SERVER_EVENT_EVAL_RESULTS_DATA,
+                    json!({
+                        "results": results,
+                        "langsmith_active": crate::langsmith::global_tracer().is_some(),
+                    }),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_RUN_JUDGE_EVAL => {
+                let parsed: crate::protocol::RunJudgeEvalPayload =
+                    serde_json::from_value(payload)?;
+                let Some((state, _)) = self.db_manager.load_checkpoint(&parsed.thread_id)? else {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": format!("No checkpoint found for session {}.", parsed.thread_id)}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return Ok(());
+                };
+                let deps = self.state.lock().await.runtime_deps.clone();
+                let Some(ref llm) = deps.llm else {
+                    self.send_to(
+                        SERVER_EVENT_ERROR,
+                        json!({"message": "No LLM configured to run judge evaluation."}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return Ok(());
+                };
+                let scores = crate::evaluators::evaluate_with_judge(
+                    &state,
+                    if state.problem_resolved { "completed" } else { "paused" },
+                    &[],
+                    llm.as_ref(),
+                )
+                .await?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                for s in &scores {
+                    let row = crate::db::EvalResultRow {
+                        eval_id: format!("{}:{}", parsed.thread_id, s.evaluator),
+                        thread_id: parsed.thread_id.clone(),
+                        trace_id: None,
+                        evaluator: s.evaluator.clone(),
+                        score: s.score,
+                        passed: s.passed,
+                        comment: s.comment.clone(),
+                        details_json: serde_json::to_string(&s.details).unwrap_or_else(|_| "{}".to_string()),
+                        created_at_ms: now_ms,
+                    };
+                    let _ = self.db_manager.record_eval_result(&row);
+                }
+                let results = self.db_manager.list_eval_results(None, 50)?;
+                self.send_to(
+                    SERVER_EVENT_EVAL_RESULTS_DATA,
+                    json!({
+                        "results": results,
+                        "langsmith_active": crate::langsmith::global_tracer().is_some(),
+                    }),
+                    req_id,
+                    None,
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_GET_AGENT_MEMORY => {
+                let parsed: crate::protocol::GetAgentMemoryPayload =
+                    serde_json::from_value(payload).unwrap_or_default();
+                let memories = self.db_manager.list_agent_memory(
+                    parsed.os_name.as_deref(),
+                    parsed.kind.as_deref(),
+                    parsed.limit,
+                )?;
+                self.send_to(
+                    SERVER_EVENT_AGENT_MEMORY_DATA,
+                    json!({"memories": memories}),
+                    req_id,
+                    Some(client_id),
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_DELETE_AGENT_MEMORY => {
+                let parsed: crate::protocol::DeleteAgentMemoryPayload =
+                    serde_json::from_value(payload)?;
+                let _ = self.db_manager.delete_agent_memory(&parsed.memory_id)?;
+                let memories = self.db_manager.list_agent_memory(None, None, 100)?;
+                self.send_to(
+                    SERVER_EVENT_AGENT_MEMORY_DATA,
+                    json!({"memories": memories}),
+                    req_id,
+                    None,
+                );
+                Ok(())
+            }
+            CLIENT_EVENT_SUBMIT_USER_FEEDBACK => {
+                let parsed: crate::protocol::SubmitUserFeedbackPayload =
+                    serde_json::from_value(payload)?;
+                let clamped = parsed.score.clamp(0.0, 1.0);
+                let safe_comment = crate::langsmith::redact_langsmith_text(&parsed.comment, &[]);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let eval_row = crate::db::EvalResultRow {
+                    eval_id: format!("{}:user_feedback", parsed.thread_id),
+                    thread_id: parsed.thread_id.clone(),
+                    trace_id: parsed.trace_id.clone(),
+                    evaluator: "user_feedback".to_string(),
+                    score: clamped,
+                    passed: clamped >= 0.5,
+                    comment: safe_comment.clone(),
+                    details_json: json!({"source": "human_ui"}).to_string(),
+                    created_at_ms: now_ms,
+                };
+                self.db_manager.record_eval_result(&eval_row)?;
+                if !safe_comment.trim().is_empty() {
+                    let kind = if clamped >= 0.5 {
+                        crate::agent_memory::MemoryKind::KnownFix
+                    } else {
+                        crate::agent_memory::MemoryKind::FailedAttempt
+                    };
+                    let _ = crate::agent_memory::AgentMemoryStore::new().remember(
+                        &self.db_manager,
+                        kind,
+                        std::env::consts::OS,
+                        &format!("user-feedback-{}", parsed.thread_id),
+                        &safe_comment,
+                        vec!["user-feedback".to_string()],
+                        Some(&parsed.thread_id),
+                    );
+                }
+                if let Some(ref tid) = parsed.trace_id {
+                    if let Ok(run_uuid) = uuid::Uuid::parse_str(tid) {
+                        crate::langsmith::post_global_feedback(
+                            run_uuid,
+                            "user_feedback",
+                            clamped,
+                            &safe_comment,
+                        )
+                        .await;
+                    }
+                }
+                self.send_to(
+                    SERVER_EVENT_FEEDBACK_ACK,
+                    json!({"ok": true, "thread_id": parsed.thread_id, "score": clamped}),
+                    req_id,
+                    Some(client_id),
                 );
                 Ok(())
             }

@@ -584,6 +584,9 @@ impl HttpChatClient {
         max_tokens: Option<u32>,
         json_mode: bool,
     ) -> Result<String> {
+        if let Some(reason) = crate::agent_memory::check_global_budget_exceeded() {
+            bail!("{reason}");
+        }
         let provider_label = match &self.kind {
             ProviderKind::Google => "google",
             ProviderKind::Anthropic => "anthropic",
@@ -633,6 +636,10 @@ impl HttpChatClient {
 
         match result {
             Ok((text, usage)) => {
+                crate::agent_memory::record_global_llm_usage(
+                    system_prompt.len() + user_prompt.len(),
+                    text.len(),
+                );
                 if let Some(run) = run_handle {
                     let extra = usage.map(|u| json!({"usage_metadata": u}));
                     run.finish_ok(json!({"content": text}), extra);
@@ -640,6 +647,10 @@ impl HttpChatClient {
                 Ok(text)
             }
             Err(e) => {
+                crate::agent_memory::record_global_llm_usage(
+                    system_prompt.len() + user_prompt.len(),
+                    0,
+                );
                 if let Some(run) = run_handle {
                     run.finish_err(&sanitize_error_message(&e.to_string(), &self.api_key), None);
                 }
