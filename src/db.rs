@@ -93,12 +93,14 @@ pub fn get_app_data_dir() -> PathBuf {
     PathBuf::from(".").join("FixAI")
 }
 
-/// Return the FixAI ProgramData directory (`%ProgramData%\FixAI` or `FIXAI_STORAGE_DIR`).
+/// Return the Kestrel ProgramData directory (`KESTREL_STORAGE_DIR`, legacy `FIXAI_STORAGE_DIR`, or `%ProgramData%\FixAI`).
 pub fn get_program_data_dir() -> PathBuf {
-    if let Ok(override_dir) = env::var("FIXAI_STORAGE_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    for var in ["KESTREL_STORAGE_DIR", "FIXAI_STORAGE_DIR"] {
+        if let Ok(override_dir) = env::var(var) {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
     if let Ok(pd) = env::var("ProgramData") {

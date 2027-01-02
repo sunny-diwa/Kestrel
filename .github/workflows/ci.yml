@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, "fix/**"]
 
 permissions:
   contents: read
@@ -24,13 +24,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO_SLUG: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          REF_NAME: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          CHECKOUT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
           git init --object-format=sha256 .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO_SLUG}.git"
-          git fetch --depth=1 origin "refs/heads/${REF_NAME}:refs/remotes/origin/${REF_NAME}"
-          git checkout --detach "refs/remotes/origin/${REF_NAME}"
-          git remote set-url origin "https://github.com/${REPO_SLUG}.git"
+          git remote add origin "https://github.com/${REPO_SLUG}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -52,13 +52,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO_SLUG: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          REF_NAME: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          CHECKOUT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
           git init --object-format=sha256 .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO_SLUG}.git"
-          git fetch --depth=1 origin "refs/heads/${REF_NAME}:refs/remotes/origin/${REF_NAME}"
-          git checkout --detach "refs/remotes/origin/${REF_NAME}"
-          git remote set-url origin "https://github.com/${REPO_SLUG}.git"
+          git remote add origin "https://github.com/${REPO_SLUG}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -88,13 +88,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REF_NAME: ${{ github.ref_name }}
+          CHECKOUT_SHA: ${{ github.sha }}
         run: |
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
           git init --object-format=sha256 .
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "refs/tags/${REF_NAME}:refs/tags/${REF_NAME}"
-          git checkout --detach "refs/tags/${REF_NAME}"
-          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth=1 origin "${CHECKOUT_SHA}"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build stripped release binary

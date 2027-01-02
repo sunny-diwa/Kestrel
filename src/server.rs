@@ -101,10 +101,52 @@ use crate::stats::{
     AlarmRule, JsonlFileAlarmSink, StatsConfig, StatsEventCallback, StatsService, TracingAlarmSink,
 };
 use crate::runner::{
-    build_powershell_command, get_session_dir, initiate_reboot_handshake, resolve_app_executable,
+    build_shell_command, get_session_dir, initiate_reboot_handshake, resolve_app_executable,
     restrict_administrators_acl, run_phase_with_watchdog, unregister_reboot_task,
 };
 use crate::state::{ConversationDelta, TroubleshooterState};
+
+fn validate_offline_path_within_app_data(raw: &Path, label: &str) -> Result<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        anyhow::bail!("{label} must not be empty.");
+    }
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("{label} must not contain parent directory traversal ('..').");
+    }
+    let root = crate::db::get_app_data_dir();
+    let _ = fs::create_dir_all(&root);
+    let canon_root = fs::canonicalize(&root).unwrap_or(root);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        canon_root.join(raw)
+    };
+    let mut existing = candidate;
+    let mut tail = Vec::new();
+    while fs::symlink_metadata(&existing).is_err() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing)
+        .map_err(|e| anyhow::anyhow!("{label} could not be resolved safely: {e}"))?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&canon_root) {
+        anyhow::bail!(
+            "{label} must reside inside the Kestrel app data directory ({}).",
+            canon_root.display()
+        );
+    }
+    Ok(resolved)
+}
 
 pub fn get_default_ipc_secret_path() -> PathBuf {
     get_program_data_dir().join(".ipc_secret")
@@ -2224,8 +2266,14 @@ impl FixAIServer {
                         .set_config("offline_tier", &parsed.offline_tier)?;
                 }
                 if !parsed.offline_model_path.is_empty() {
-                    self.db_manager
-                        .set_config("offline_model_path", &parsed.offline_model_path)?;
+                    let safe_model_path = validate_offline_path_within_app_data(
+                        Path::new(&parsed.offline_model_path),
+                        "offline_model_path",
+                    )?;
+                    self.db_manager.set_config(
+                        "offline_model_path",
+                        &safe_model_path.to_string_lossy(),
+                    )?;
                 }
                 if !parsed.api_key.is_empty() {
                     let target = if parsed.mode == "cloud" {
@@ -3052,22 +3100,65 @@ impl FixAIServer {
             return;
         }
         if action == "rollback" {
+            let mut rollback_err: Option<String> = None;
             if let Ok(Some((s, _))) = self.db_manager.load_checkpoint(thread_id) {
                 if let Some(rb_code) = s.rollback_code.as_deref().filter(|c| !c.trim().is_empty()) {
                     let deps = self.state.lock().await.runtime_deps.clone();
-                    let sdir = get_session_dir(thread_id, deps.session_base_dir.as_deref());
-                    let _ = run_phase_with_watchdog(
-                        build_powershell_command(rb_code),
-                        1,
-                        1,
-                        deps.phase_timeout,
-                        Some(rb_code),
-                        Some(&sdir),
-                        false,
-                        deps.subprocess_executor.as_ref(),
+                    match crate::nodes::authorize_command_execution(
+                        thread_id,
+                        "reconcile_rollback",
+                        rb_code,
+                        &deps,
                     )
-                    .await;
+                    .await
+                    {
+                        Err(reason) => {
+                            rollback_err = Some(reason);
+                        }
+                        Ok(()) => {
+                            let sdir = get_session_dir(thread_id, deps.session_base_dir.as_deref());
+                            match run_phase_with_watchdog(
+                                build_shell_command(rb_code),
+                                1,
+                                1,
+                                deps.phase_timeout,
+                                Some(rb_code),
+                                Some(&sdir),
+                                false,
+                                deps.subprocess_executor.as_ref(),
+                            )
+                            .await
+                            {
+                                Ok(res) if res.exit_code == 0 && !res.fatal => {}
+                                Ok(res) => {
+                                    rollback_err = Some(if !res.stderr.trim().is_empty() {
+                                        res.stderr
+                                    } else if !res.reason.trim().is_empty() {
+                                        res.reason
+                                    } else {
+                                        format!("Rollback exited with code {}", res.exit_code)
+                                    });
+                                }
+                                Err(e) => {
+                                    rollback_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(err) = rollback_err {
+                self.send_to(
+                    SERVER_EVENT_SESSION_END,
+                    json!({
+                        "summary": format!("Orphaned session {thread_id} rollback failed or was denied: {err}"),
+                        "success": false,
+                        "error": err
+                    }),
+                    req_id,
+                    None,
+                );
+                return;
             }
             let _ = self
                 .db_manager
@@ -3107,14 +3198,34 @@ impl FixAIServer {
             );
             return;
         };
+        if !manifest_res.verified {
+            self.send_to(
+                SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT,
+                json!({"ok": false, "error": "Offline manifest signature verification failed; refusing to download unverified assets."}),
+                req_id,
+                Some(client_id),
+            );
+            return;
+        }
         let tier_id = parsed
             .tier_id
             .or(hw.recommended_offline_tier.clone())
             .unwrap_or_else(|| "vram_4gb".to_string());
-        let models_dir = parsed
-            .storage_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(get_default_models_dir);
+        let models_dir = match parsed.storage_dir {
+            Some(dir) => match validate_offline_path_within_app_data(Path::new(&dir), "storage_dir") {
+                Ok(safe) => safe,
+                Err(e) => {
+                    self.send_to(
+                        SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT,
+                        json!({"ok": false, "error": e.to_string()}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return;
+                }
+            },
+            None => get_default_models_dir(),
+        };
         let _ = self
             .db_manager
             .set_config("offline_models_dir", &models_dir.to_string_lossy());
@@ -3216,6 +3327,15 @@ impl FixAIServer {
             );
             return;
         };
+        if !manifest_res.verified {
+            self.send_to(
+                SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT,
+                json!({"ok": false, "error": "Offline manifest signature verification failed; refusing to upgrade from unverified manifest."}),
+                req_id,
+                Some(client_id),
+            );
+            return;
+        }
         let tier_id = parsed
             .tier_id
             .or(hw.recommended_offline_tier.clone())
@@ -3233,26 +3353,51 @@ impl FixAIServer {
             return;
         };
 
-        let models_dir = parsed
-            .storage_dir
-            .map(PathBuf::from)
-            .or_else(|| {
-                self.db_manager
-                    .get_config("offline_models_dir", None)
-                    .ok()
-                    .flatten()
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(get_default_models_dir);
+        let models_dir = match parsed.storage_dir {
+            Some(dir) => match validate_offline_path_within_app_data(Path::new(&dir), "storage_dir") {
+                Ok(safe) => safe,
+                Err(e) => {
+                    self.send_to(
+                        SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT,
+                        json!({"ok": false, "upgraded": true, "error": e.to_string()}),
+                        req_id,
+                        Some(client_id),
+                    );
+                    return;
+                }
+            },
+            None => self
+                .db_manager
+                .get_config("offline_models_dir", None)
+                .ok()
+                .flatten()
+                .and_then(|d| validate_offline_path_within_app_data(Path::new(&d), "offline_models_dir").ok())
+                .unwrap_or_else(get_default_models_dir),
+        };
         let staging_dir = get_default_staging_dir();
         let staged_path = staging_dir.join(format!("upgrade_{tier_id}.gguf"));
-        let active_path = self
+        let active_path = match self
             .db_manager
             .get_config("offline_model_path", None)
             .ok()
             .flatten()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| models_dir.join("active_model.gguf"));
+        {
+            Some(p) if !p.trim().is_empty() => {
+                match validate_offline_path_within_app_data(Path::new(&p), "offline_model_path") {
+                    Ok(safe) => safe,
+                    Err(e) => {
+                        self.send_to(
+                            SERVER_EVENT_OFFLINE_DOWNLOAD_RESULT,
+                            json!({"ok": false, "tier_id": tier_id, "upgraded": true, "error": e.to_string()}),
+                            req_id,
+                            Some(client_id),
+                        );
+                        return;
+                    }
+                }
+            }
+            _ => models_dir.join("active_model.gguf"),
+        };
         let expected_sha = tier_meta
             .get("sha256")
             .and_then(|v| v.as_str())
@@ -3307,6 +3452,41 @@ impl FixAIServer {
                 } else {
                     fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0)
                 };
+                let smoke_ok = if self.mock_mode {
+                    true
+                } else {
+                    let mut smoke_mgr = LlamaManager::default();
+                    let smoke_launch = smoke_mgr
+                        .start_with_fallback(
+                            &staged_path,
+                            &hw.preferred_backend,
+                            None,
+                            None,
+                            None,
+                            Some(&expected_sha),
+                            2048,
+                            None,
+                            Duration::from_secs(20),
+                        )
+                        .await;
+                    let ok = if smoke_launch.ok {
+                        arun_smoke_test(
+                            "builtin_offline",
+                            "",
+                            "",
+                            "",
+                            "",
+                            smoke_launch.port,
+                            15,
+                        )
+                        .await
+                        .ok
+                    } else {
+                        false
+                    };
+                    smoke_mgr.stop();
+                    ok
+                };
                 let mut llama = self.llama_manager.lock().await;
                 match llama
                     .safe_replace_model(
@@ -3316,7 +3496,7 @@ impl FixAIServer {
                         size_to_check,
                         &hw.preferred_backend,
                         None,
-                        true,
+                        smoke_ok,
                     )
                     .await
                 {
