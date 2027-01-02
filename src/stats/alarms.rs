@@ -82,6 +82,28 @@ pub struct AlarmRule {
 }
 
 impl AlarmRule {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("Alarm rule id must not be empty.".to_string());
+        }
+        if !self.threshold.is_finite() {
+            return Err("Alarm threshold must be a finite number.".to_string());
+        }
+        if !self.hysteresis.is_finite() || self.hysteresis < 0.0 {
+            return Err("Alarm hysteresis must be finite and >= 0.".to_string());
+        }
+        if self.sustain_samples == 0 {
+            return Err("Alarm sustain_samples must be >= 1.".to_string());
+        }
+        if self.cooldown_secs > (i64::MAX / 2000) as u64 {
+            return Err("Alarm cooldown_secs exceeds maximum supported range.".to_string());
+        }
+        if self.metric.unit() == "%" && !(0.0..=100.0).contains(&self.threshold) {
+            return Err("Percentage alarm threshold must be within 0..=100.".to_string());
+        }
+        Ok(())
+    }
+
     pub fn display_name_or_label(&self) -> &str {
         if self.label.trim().is_empty() {
             self.metric.display_name()
@@ -384,10 +406,15 @@ impl AlarmEngine {
             let Some(value) = rule.metric.extract(snapshot) else {
                 continue;
             };
+            if !value.is_finite() || !rule.threshold.is_finite() {
+                continue;
+            }
             rt.last_value = Some(value);
 
             let needed = rule.sustain_samples.max(1);
-            let cooldown_ms = (rule.cooldown_secs as i64).saturating_mul(1000);
+            let cooldown_ms = i64::try_from(rule.cooldown_secs)
+                .unwrap_or(i64::MAX / 2000)
+                .saturating_mul(1000);
 
             if rule.operator.is_breached(value, rule.threshold) {
                 rt.breach_streak = rt.breach_streak.saturating_add(1);

@@ -183,9 +183,7 @@ pub fn is_supported_cloud_provider(provider_id: &str, entry: &Value) -> bool {
         .or_else(|| default_provider_base_url(&pid))
         .unwrap_or("")
         .trim();
-    !api_url.is_empty()
-        && !api_url.contains("${")
-        && (api_url.starts_with("http://") || api_url.starts_with("https://"))
+    !api_url.is_empty() && !api_url.contains("${") && api_url.starts_with("https://")
 }
 
 pub fn resolve_binding(provider_id: &str, provider_entry: &Map<String, Value>) -> &'static str {
@@ -251,9 +249,10 @@ impl ModelsDevManager {
     ) -> Self {
         let client = reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(fetch_timeout)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("valid ModelsDevManager HTTP client");
         Self {
             cache_path,
             fallback_path,
@@ -267,7 +266,7 @@ impl ModelsDevManager {
 
     pub fn start_background_refresh(&mut self, interval: Option<Duration>) {
         self.stop_background_refresh();
-        let period = interval.unwrap_or(self.cache_ttl);
+        let period = interval.unwrap_or(self.cache_ttl).max(Duration::from_secs(60));
         let cache_path = self.cache_path.clone();
         let fallback_path = self.fallback_path.clone();
         let api_url = self.api_url.clone();
@@ -351,18 +350,25 @@ impl ModelsDevManager {
     }
 
     pub async fn afetch_remote(&self) -> Option<Value> {
+        use futures_util::StreamExt;
+        const MAX_CATALOG_BYTES: usize = 15 * 1024 * 1024;
         let resp = self.client.get(&self.api_url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        if resp.content_length().unwrap_or(0) > 15 * 1024 * 1024 {
+        if resp.content_length().unwrap_or(0) > MAX_CATALOG_BYTES as u64 {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() > 15 * 1024 * 1024 {
-            return None;
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.ok()?;
+            if buf.len().checked_add(chunk.len())? > MAX_CATALOG_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
         }
-        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        let val: Value = serde_json::from_slice(&buf).ok()?;
         if val.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
             Some(val)
         } else {

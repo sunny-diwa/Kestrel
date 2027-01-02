@@ -19,6 +19,12 @@ fn normalize_provider(provider: &str) -> Result<String> {
     if cleaned.is_empty() {
         bail!("Provider name must be a non-empty string.");
     }
+    if cleaned
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\' || c.is_whitespace())
+    {
+        bail!("Provider name contains invalid characters.");
+    }
     Ok(cleaned)
 }
 
@@ -131,7 +137,10 @@ fn backend_write(target: &str, secret: &str) -> Result<()> {
             return Ok(());
         }
     }
-    let mut guard = fallback_store().lock().expect("credential store lock");
+    tracing::warn!("OS keyring unavailable on this platform; storing credential for '{target}' in volatile in-memory store.");
+    let mut guard = fallback_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     guard.insert(target.to_string(), secret.to_string());
     Ok(())
 }
@@ -144,7 +153,9 @@ fn backend_get(target: &str) -> Option<String> {
             return Some(val);
         }
     }
-    let guard = fallback_store().lock().expect("credential store lock");
+    let guard = fallback_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let val = guard.get(target)?.trim().to_string();
     if val.is_empty() {
         None
@@ -160,7 +171,9 @@ fn backend_delete(target: &str) -> bool {
     {
         deleted |= secret_tool_delete(target);
     }
-    let mut guard = fallback_store().lock().expect("credential store lock");
+    let mut guard = fallback_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     deleted |= guard.remove(target).is_some();
     deleted
 }
@@ -194,13 +207,13 @@ pub fn has_api_key(provider: &str) -> bool {
     get_api_key(provider).is_some()
 }
 
-/// Return a masked representation preserving at most the last 4 characters.
+/// Return a masked representation preserving at most the last 4 characters on secrets > 6 chars.
 pub fn mask_secret(secret: &str) -> String {
     if secret.is_empty() {
         return String::new();
     }
     let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 4 {
+    if chars.len() <= 6 {
         return "•".repeat(chars.len());
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();

@@ -15,24 +15,65 @@ pub const DEFAULT_EXTERNAL_ENDPOINTS: &[(&str, &str)] = &[
 ];
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_lowercase();
     if h == "localhost" || h == "::1" || h == "127.0.0.1" {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+            }
+        };
     }
     false
 }
 
+fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_or_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                return true;
+            }
+            if !allow_private_or_loopback && (v4.is_private() || v4.is_loopback()) {
+                return true;
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4), allow_private_or_loopback);
+            }
+            let first = v6.segments()[0];
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            if is_link_local || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if !allow_private_or_loopback && (is_ula || v6.is_loopback()) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
 /// Validate an outbound HTTP(S) URL:
-/// - Rejects non-HTTP(S) schemes (`file://`, `ftp://`, etc.) and embedded userinfo (`user:pass@`).
-/// - Rejects link-local / cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `0.0.0.0`).
+/// - Rejects non-HTTP(S) schemes (`file://`, `ftp://`, etc.), backslashes, zone IDs, and embedded userinfo (`user:pass@`).
+/// - Rejects link-local / cloud metadata / unspecified addresses (including IPv4-mapped IPv6 `::ffff:169.254.169.254`).
 /// - Requires `https://` for all non-loopback hosts so API keys/webhooks never travel in cleartext.
 pub fn validate_outbound_url(raw_url: &str, allow_http_loopback: bool) -> Result<String> {
     let cleaned = raw_url.trim().trim_end_matches('/');
     if cleaned.is_empty() {
         bail!("URL must not be empty.");
+    }
+    if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("URL contains invalid whitespace or control characters.");
     }
     let (scheme, rest) = cleaned
         .split_once("://")
@@ -41,19 +82,27 @@ pub fn validate_outbound_url(raw_url: &str, allow_http_loopback: bool) -> Result
     if scheme_lower != "https" && scheme_lower != "http" {
         bail!("Disallowed URL scheme '{scheme_lower}'; only http/https are allowed.");
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.is_empty() {
         bail!("URL is missing host.");
+    }
+    if rest.starts_with('\\') || authority.contains('\\') {
+        bail!("Backslash in URL authority is not allowed.");
     }
     if authority.contains('@') {
         bail!("Embedded URL credentials (user:pass@host) are not allowed.");
     }
-    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    if authority.contains('%') {
+        bail!("Percent-encoded characters or IPv6 zone IDs in URL host are not allowed.");
+    }
+    let parsed: http::Uri = cleaned
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Invalid URL syntax: {e}"))?;
+    let Some(parsed_auth) = parsed.authority() else {
+        bail!("URL is missing a valid authority/host.");
     };
-    let host_lower = host.trim().to_lowercase();
+    let _ = parsed_auth.port_u16();
+    let host_lower = parsed_auth.host().trim_start_matches('[').trim_end_matches(']').to_lowercase();
     if host_lower.is_empty() {
         bail!("URL host must not be empty.");
     }
@@ -61,17 +110,8 @@ pub fn validate_outbound_url(raw_url: &str, allow_http_loopback: bool) -> Result
         bail!("Wildcard host '{host_lower}' is not allowed for outbound requests.");
     }
     if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) if v4.is_link_local() || v4.is_unspecified() => {
-                bail!("Blocked link-local/metadata/unspecified IPv4 address: {v4}");
-            }
-            std::net::IpAddr::V6(v6) => {
-                let first = v6.segments()[0];
-                if (first & 0xffc0) == 0xfe80 || v6.is_unspecified() {
-                    bail!("Blocked link-local/unspecified IPv6 address: {v6}");
-                }
-            }
-            _ => {}
+        if is_forbidden_ip(ip, allow_http_loopback) {
+            bail!("Blocked disallowed/link-local/private/unspecified IP address: {ip}");
         }
     }
     if scheme_lower == "http" && !(allow_http_loopback && is_loopback_host(&host_lower)) {
@@ -80,16 +120,59 @@ pub fn validate_outbound_url(raw_url: &str, allow_http_loopback: bool) -> Result
     Ok(cleaned.to_string())
 }
 
+/// Resolve hostname via OS DNS (when not already an IP literal) and reject forbidden target IPs.
+/// Intended to blunt DNS-rebinding SSRF before sending webhooks or remote requests.
+pub fn validate_outbound_host_ips(raw_url: &str, allow_private_or_loopback: bool) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    let uri: http::Uri = raw_url
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Invalid URL syntax: {e}"))?;
+    let Some(auth) = uri.authority() else {
+        bail!("URL is missing authority.");
+    };
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = auth
+        .port_u16()
+        .unwrap_or_else(|| if uri.scheme_str() == Some("http") { 80 } else { 443 });
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip(), allow_private_or_loopback) {
+                bail!(
+                    "Host '{host}' resolves to forbidden IP address {}; refusing outbound request.",
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn normalize_base_url(base_url: &str) -> Result<String> {
     validate_outbound_url(base_url, true)
 }
 
-fn build_auth_headers(api_key: Option<&str>) -> HeaderMap {
+fn is_url_loopback(url: &str) -> bool {
+    url.parse::<http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn build_auth_headers(base_url: &str, api_key: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let token = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| get_api_key("external_local"))
+        .or_else(|| {
+            if is_url_loopback(base_url) {
+                get_api_key("external_local")
+            } else {
+                None
+            }
+        })
         .unwrap_or_default();
     if !token.is_empty() {
         if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
@@ -137,14 +220,16 @@ impl ExternalLLMManager {
     pub fn new(timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("valid ExternalLLMManager HTTP client");
         Self { timeout, client }
     }
 
     pub async fn alist_models(&self, base_url: &str, api_key: Option<&str>) -> Result<Vec<String>> {
         let normalized = normalize_base_url(base_url)?;
-        let headers = build_auth_headers(api_key);
+        validate_outbound_host_ips(&normalized, is_url_loopback(&normalized))?;
+        let headers = build_auth_headers(&normalized, api_key);
         let resp = self
             .client
             .get(format!("{normalized}/models"))
@@ -160,7 +245,10 @@ impl ExternalLLMManager {
         let Ok(normalized) = normalize_base_url(base_url) else {
             return false;
         };
-        let headers = build_auth_headers(api_key);
+        if validate_outbound_host_ips(&normalized, is_url_loopback(&normalized)).is_err() {
+            return false;
+        }
+        let headers = build_auth_headers(&normalized, api_key);
         self.client
             .get(format!("{normalized}/models"))
             .headers(headers)

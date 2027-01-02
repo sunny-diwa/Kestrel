@@ -135,16 +135,44 @@ pub fn verify_file_sha256(file_path: &Path, expected_sha256: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Extract a zip archive while strictly preventing Zip-Slip path traversal.
+/// Extract a zip archive while strictly preventing Zip-Slip path traversal, symlinks, and zip bombs.
 pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    const MAX_ZIP_ENTRIES: usize = 2048;
+    const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
     fs::create_dir_all(dest_dir)?;
     let dest_root = fs::canonicalize(dest_dir)?;
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!("Zip archive exceeds maximum entry count ({MAX_ZIP_ENTRIES}).");
+    }
 
-    // Pass 1: validate every member path before writing anything to disk
+    // Pass 1: validate every member path, symlink mode, and declared size before writing anything
+    let mut total_declared: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
+        if entry
+            .unix_mode()
+            .map(|m| (m & 0o170000) == 0o120000)
+            .unwrap_or(false)
+        {
+            return Err(ZipSlipError(format!(
+                "Blocked symlink entry in zip archive: {}",
+                entry.name()
+            ))
+            .into());
+        }
+        if entry.size() > MAX_ENTRY_BYTES {
+            bail!("Zip entry '{}' exceeds single-file size limit.", entry.name());
+        }
+        total_declared = total_declared
+            .checked_add(entry.size())
+            .ok_or_else(|| anyhow::anyhow!("Zip archive size overflow."))?;
+        if total_declared > MAX_TOTAL_BYTES {
+            bail!("Zip archive exceeds maximum total uncompressed size limit.");
+        }
         let Some(rel_path) = entry.enclosed_name() else {
             return Err(ZipSlipError(format!(
                 "Blocked Zip-Slip path traversal entry: {}",
@@ -162,10 +190,12 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         }
     }
 
-    // Pass 2: extract
+    // Pass 2: extract with runtime byte cap (do not trust zip headers alone)
     let mut extracted = Vec::new();
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
+        let mode = entry.unix_mode();
         let rel_path = entry
             .enclosed_name()
             .expect("validated enclosed_name in pass 1");
@@ -178,7 +208,26 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
             fs::create_dir_all(parent)?;
         }
         let mut out = File::create(&target)?;
-        io::copy(&mut entry, &mut out)?;
+        let remaining_total = MAX_TOTAL_BYTES.saturating_sub(total_written);
+        let limit = remaining_total.min(MAX_ENTRY_BYTES);
+        let mut limited = io::Read::take(&mut entry, limit.saturating_add(1));
+        let written = io::copy(&mut limited, &mut out)?;
+        if written > limit {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            bail!("Zip entry exceeded uncompressed size limit during extraction.");
+        }
+        total_written = total_written.saturating_add(written);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let exec_bits = m & 0o111;
+            if exec_bits != 0 {
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644 | exec_bits));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         extracted.push(target);
     }
 
@@ -265,9 +314,10 @@ impl OfflineManifestManager {
     ) -> Self {
         let client = reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("valid OfflineManifestManager HTTP client");
         Self {
             cache_dir,
             fallback_path,
@@ -341,21 +391,37 @@ impl OfflineManifestManager {
 
     /// Async fetch remote manifest & signature, verify Ed25519 before caching, else fallback.
     pub async fn afetch_and_verify(&self) -> Result<ManifestLoadResult> {
+        async fn read_bounded(
+            resp: reqwest::Response,
+            max_bytes: usize,
+            label: &str,
+        ) -> Result<Vec<u8>> {
+            if resp.content_length().unwrap_or(0) > max_bytes as u64 {
+                bail!("Remote {label} exceeds {max_bytes} byte safety limit.");
+            }
+            let mut buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res?;
+                if buf
+                    .len()
+                    .checked_add(chunk.len())
+                    .map(|n| n > max_bytes)
+                    .unwrap_or(true)
+                {
+                    bail!("Remote {label} exceeded {max_bytes} byte safety cap.");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf)
+        }
+
         let fetch_res: Result<(Vec<u8>, Vec<u8>)> = async {
             let m_resp = self.client.get(&self.manifest_url).send().await?.error_for_status()?;
             let s_resp = self.client.get(&self.signature_url).send().await?.error_for_status()?;
-            if m_resp.content_length().unwrap_or(0) > 5 * 1024 * 1024 {
-                bail!("Remote manifest exceeds 5 MiB safety limit.");
-            }
-            if s_resp.content_length().unwrap_or(0) > 4096 {
-                bail!("Remote manifest signature exceeds 4 KiB safety limit.");
-            }
-            let m_bytes = m_resp.bytes().await?;
-            let s_bytes = s_resp.bytes().await?;
-            if m_bytes.len() > 5 * 1024 * 1024 || s_bytes.len() > 4096 {
-                bail!("Remote manifest or signature exceeded safety size cap.");
-            }
-            Ok((m_bytes.to_vec(), s_bytes.to_vec()))
+            let m_bytes = read_bounded(m_resp, 5 * 1024 * 1024, "manifest").await?;
+            let s_bytes = read_bounded(s_resp, 4096, "manifest signature").await?;
+            Ok((m_bytes, s_bytes))
         }
         .await;
 
@@ -515,29 +581,50 @@ pub async fn download_and_verify_file(
         }
     }
 
-    let stage_root = staging_dir
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| get_app_data_dir().join("staging"));
-    fs::create_dir_all(&stage_root)?;
     let fname = dest_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download.bin");
-    let part_path = stage_root.join(format!("{fname}.part"));
+    let clean_exp = expected_sha256.trim().to_lowercase();
+    if clean_exp.is_empty() || clean_exp.starts_with('<') {
+        return Err(ManifestVerificationError(format!(
+            "Missing or placeholder SHA-256 checksum for {fname}"
+        ))
+        .into());
+    }
+
+    let stage_root = staging_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| get_app_data_dir().join("staging"));
+    fs::create_dir_all(&stage_root)?;
+    let unique_suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let part_path = stage_root.join(format!("{fname}.{unique_suffix}.part"));
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let client = reqwest::Client::builder()
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
         .build()?;
 
+    const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     let mut last_error: Option<anyhow::Error> = None;
     for url in urls {
         let attempt: Result<()> = async {
-            let resp = client.get(url).send().await?.error_for_status()?;
+            let safe_url = crate::external_llm_manager::validate_outbound_url(url, false)?;
+            crate::external_llm_manager::validate_outbound_host_ips(&safe_url, false)?;
+            let resp = client.get(&safe_url).send().await?.error_for_status()?;
+            let max_allowed = expected_size_bytes
+                .unwrap_or(MAX_DOWNLOAD_BYTES)
+                .min(MAX_DOWNLOAD_BYTES);
+            if let Some(cl) = resp.content_length() {
+                if cl > max_allowed {
+                    bail!("Remote file {fname} exceeds allowed size ({cl} > {max_allowed} bytes)");
+                }
+            }
             let total = resp.content_length().or(expected_size_bytes).unwrap_or(0);
             let mut file = File::create(&part_path)?;
             let mut hasher = Sha256::new();
@@ -545,9 +632,15 @@ pub async fn download_and_verify_file(
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
+                let next_total = downloaded
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("Download size overflow for {fname}"))?;
+                if next_total > max_allowed {
+                    bail!("Downloaded stream for {fname} exceeded allowed size limit ({max_allowed} bytes)");
+                }
                 file.write_all(&chunk)?;
                 hasher.update(&chunk);
-                downloaded += chunk.len() as u64;
+                downloaded = next_total;
                 if let Some(cb) = progress_cb {
                     let pct = if total > 0 {
                         ((downloaded as f64 / total as f64) * 1000.0).round() / 10.0
@@ -559,7 +652,7 @@ pub async fn download_and_verify_file(
                         "bytes_downloaded": downloaded,
                         "total_bytes": total,
                         "percent": pct.min(100.0),
-                        "url": url
+                        "url": safe_url
                     }));
                 }
             }
@@ -574,8 +667,7 @@ pub async fn download_and_verify_file(
             }
 
             let actual_hash = hex::encode(hasher.finalize());
-            let clean_exp = expected_sha256.trim().to_lowercase();
-            if clean_exp.is_empty() || clean_exp.starts_with('<') || actual_hash != clean_exp {
+            if actual_hash != clean_exp {
                 return Err(ManifestVerificationError(format!(
                     "SHA-256 verification failed for {fname}"
                 ))
@@ -614,9 +706,13 @@ fn flatten_extracted_runtime(extract_dir: &Path, runtime_dir: &Path) -> Result<(
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(path);
-            } else if path.is_file() {
+            } else if meta.is_file() {
                 if let Some(name) = path.file_name() {
                     fs::copy(&path, runtime_dir.join(name))?;
                 }
@@ -679,11 +775,11 @@ pub async fn download_offline_assets(
     let runtime_size: u64 = runtime_archives
         .iter()
         .map(|(_, _, m)| m.get("size").and_then(|v| v.as_u64()).unwrap_or(0))
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let (free_bytes, _) = query_disk_space(Some(models_dir));
     if free_bytes > 0 {
         let plan = calculate_upgrade_storage(
-            model_size + runtime_size,
+            model_size.saturating_add(runtime_size),
             0,
             DEFAULT_DOWNLOAD_BUFFER_BYTES,
             Some(free_bytes),

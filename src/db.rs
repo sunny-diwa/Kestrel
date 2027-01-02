@@ -131,6 +131,7 @@ fn valid_thread_id_regex() -> &'static Regex {
 
 pub fn is_safe_thread_id(thread_id: &str) -> bool {
     !thread_id.is_empty()
+        && thread_id.len() <= 128
         && thread_id != "."
         && thread_id != ".."
         && !thread_id.contains("..")
@@ -139,7 +140,11 @@ pub fn is_safe_thread_id(thread_id: &str) -> bool {
 
 fn remove_child_dir_strict(parent: &Path, child_name: &str) {
     let target = parent.join(child_name);
-    if !target.exists() {
+    let Ok(meta) = fs::symlink_metadata(&target) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        let _ = fs::remove_file(&target);
         return;
     }
     let (Ok(canon_parent), Ok(canon_target)) = (fs::canonicalize(parent), fs::canonicalize(&target))
@@ -208,7 +213,9 @@ impl DatabaseManager {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                if let Err(e) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)) {
+                    tracing::warn!("Failed to chmod 0700 DB dir {}: {e}", parent.display());
+                }
             }
         }
         let conn = Connection::open(&resolved)
@@ -216,7 +223,9 @@ impl DatabaseManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600));
+            if let Err(e) = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600)) {
+                tracing::warn!("Failed to chmod 0600 DB file {}: {e}", resolved.display());
+            }
         }
         conn.execute_batch(
             "PRAGMA busy_timeout=5000;
@@ -224,6 +233,19 @@ impl DatabaseManager {
              PRAGMA foreign_keys=ON;
              PRAGMA journal_mode=WAL;",
         )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", resolved.display()));
+                if sidecar.exists() {
+                    if let Err(e) = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!("Failed to chmod 0600 {}: {e}", sidecar.display());
+                    }
+                }
+            }
+        }
 
         let mgr = Self {
             db_path: resolved,
@@ -360,7 +382,15 @@ impl DatabaseManager {
                     updated_at_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_memory_os_kind
-                    ON agent_memory(os_name, kind, updated_at_ms DESC);",
+                    ON agent_memory(os_name, kind, updated_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_agent_memory_updated
+                    ON agent_memory(updated_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_conv_log_thread_turn
+                    ON conversation_log(thread_id, turn_index);
+                CREATE INDEX IF NOT EXISTS idx_cmd_approval_thread
+                    ON command_approval_log(thread_id, timestamp_unix_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_open_exposures_thread
+                    ON open_exposures(thread_id, status);",
             )?;
 
             // Migrate legacy `session_id` column to `thread_id` if present
@@ -604,41 +634,42 @@ impl DatabaseManager {
         program_data_dir: Option<&Path>,
     ) -> Result<bool> {
         let deleted = {
-            let conn = self.conn.lock().expect("db mutex poisoned");
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            let res = (|| -> Result<bool> {
-                conn.execute(
-                    "DELETE FROM conversation_log WHERE thread_id = ?1;",
-                    params![thread_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM conversation_delta WHERE thread_id = ?1;",
-                    params![thread_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM conversation_compactions WHERE thread_id = ?1;",
-                    params![thread_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM graph_checkpoints WHERE thread_id = ?1;",
-                    params![thread_id],
-                )?;
-                let n = conn.execute(
-                    "DELETE FROM chat_sessions WHERE thread_id = ?1;",
-                    params![thread_id],
-                )?;
-                Ok(n > 0)
-            })();
-            match res {
-                Ok(d) => {
-                    conn.execute_batch("COMMIT;")?;
-                    d
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(e);
-                }
-            }
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM conversation_log WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM conversation_delta WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM conversation_compactions WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM graph_checkpoints WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM command_approval_log WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM open_exposures WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.execute(
+                "DELETE FROM eval_results WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            let n = tx.execute(
+                "DELETE FROM chat_sessions WHERE thread_id = ?1;",
+                params![thread_id],
+            )?;
+            tx.commit()?;
+            n > 0
         };
 
         cleanup_session_artifacts(thread_id, session_base_dir, program_data_dir);
@@ -889,6 +920,7 @@ impl DatabaseManager {
             .trim_matches('"')
             .to_string();
         let conn = self.conn.lock().expect("db mutex poisoned");
+        let safe_msg = crate::runner::redact_secrets(&ev.message, &[]);
         conn.execute(
             "INSERT INTO stats_alarm_events (
                 rule_id, metric, kind, severity, value, threshold, unit, message, timestamp_unix_ms
@@ -901,7 +933,7 @@ impl DatabaseManager {
                 ev.value,
                 ev.threshold,
                 ev.unit,
-                ev.message,
+                safe_msg,
                 ev.timestamp_unix_ms
             ],
         )?;
@@ -909,7 +941,8 @@ impl DatabaseManager {
     }
 
     pub fn list_alarm_events(&self, limit: usize) -> Result<Vec<crate::stats::alarms::AlarmEvent>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT rule_id, metric, kind, severity, value, threshold, unit, message, timestamp_unix_ms
              FROM stats_alarm_events
@@ -917,7 +950,7 @@ impl DatabaseManager {
              LIMIT ?1;",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![cap], |r| {
                 let metric_str: String = r.get(1)?;
                 let sev_str: String = r.get(3)?;
                 let metric = crate::stats::metrics::MetricKind::parse(&metric_str)
@@ -951,7 +984,10 @@ impl DatabaseManager {
         &self,
         entry: &crate::command_gate::CommandApprovalLogEntry,
     ) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let safe_cmd = crate::runner::redact_secrets(&entry.command, &[]);
+        let safe_expl = crate::runner::redact_secrets(&entry.explanation, &[]);
+        let safe_reason = crate::runner::redact_secrets(&entry.reason, &[]);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO command_approval_log (
                 approval_id, thread_id, node, command, command_kind, second_pass_verdict,
@@ -961,14 +997,14 @@ impl DatabaseManager {
                 entry.approval_id,
                 entry.thread_id,
                 entry.node,
-                entry.command,
+                safe_cmd,
                 entry.command_kind,
                 entry.second_pass_verdict,
                 entry.risk_level,
-                entry.explanation,
+                safe_expl,
                 if entry.approved { 1i64 } else { 0i64 },
                 if entry.auto_allowed { 1i64 } else { 0i64 },
-                entry.reason,
+                safe_reason,
                 entry.timestamp_unix_ms
             ],
         )?;
@@ -979,7 +1015,8 @@ impl DatabaseManager {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::command_gate::CommandApprovalLogEntry>> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT approval_id, thread_id, node, command, command_kind, second_pass_verdict,
                     risk_level, explanation, approved, auto_allowed, reason, timestamp_unix_ms
@@ -988,7 +1025,7 @@ impl DatabaseManager {
              LIMIT ?1;",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params![cap], |r| {
                 Ok(crate::command_gate::CommandApprovalLogEntry {
                     approval_id: r.get(0)?,
                     thread_id: r.get(1)?,
@@ -1016,8 +1053,16 @@ impl DatabaseManager {
         &self,
         entry: &crate::command_gate::OpenExposureRecord,
     ) -> Result<()> {
-        let reclose_json = serde_json::to_string(&entry.reclose_commands)?;
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        let safe_reclose: Vec<String> = entry
+            .reclose_commands
+            .iter()
+            .map(|c| crate::runner::redact_secrets(c, &[]))
+            .collect();
+        let reclose_json = serde_json::to_string(&safe_reclose)?;
+        let safe_cmd = crate::runner::redact_secrets(&entry.command, &[]);
+        let safe_why = crate::runner::redact_secrets(&entry.why_no_safer_alternative, &[]);
+        let safe_notes = crate::runner::redact_secrets(&entry.notes, &[]);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO open_exposures (
                 exposure_id, thread_id, node, command, exposure_scope, why_no_safer_alternative,
@@ -1031,12 +1076,12 @@ impl DatabaseManager {
                 entry.exposure_id,
                 entry.thread_id,
                 entry.node,
-                entry.command,
+                safe_cmd,
                 entry.exposure_scope,
-                entry.why_no_safer_alternative,
+                safe_why,
                 reclose_json,
                 entry.status,
-                entry.notes,
+                safe_notes,
                 entry.created_at_ms,
                 entry.closed_at_ms
             ],
@@ -1142,16 +1187,22 @@ impl DatabaseManager {
     }
 
     pub fn record_eval_result(&self, record: &EvalResultRow) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        if !record.score.is_finite() || !(0.0..=1.0).contains(&record.score) {
+            bail!("Eval score must be a finite number in 0.0..=1.0.");
+        }
+        let safe_comment = crate::runner::redact_secrets(&record.comment, &[]);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO eval_results (
                 eval_id, thread_id, trace_id, evaluator, score, passed, comment, details_json, created_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(eval_id) DO UPDATE SET
+                 trace_id = COALESCE(excluded.trace_id, eval_results.trace_id),
                  score = excluded.score,
                  passed = excluded.passed,
                  comment = excluded.comment,
-                 details_json = excluded.details_json;",
+                 details_json = excluded.details_json,
+                 created_at_ms = excluded.created_at_ms;",
             params![
                 record.eval_id,
                 record.thread_id,
@@ -1159,7 +1210,7 @@ impl DatabaseManager {
                 record.evaluator,
                 record.score,
                 if record.passed { 1i64 } else { 0i64 },
-                record.comment,
+                safe_comment,
                 record.details_json,
                 record.created_at_ms,
             ],
@@ -1210,6 +1261,7 @@ impl DatabaseManager {
                 memory_id, kind, os_name, topic, content, tags_json, source_thread_id, hit_count, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(memory_id) DO UPDATE SET
+                 topic = excluded.topic,
                  content = excluded.content,
                  tags_json = excluded.tags_json,
                  source_thread_id = excluded.source_thread_id,

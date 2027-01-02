@@ -216,7 +216,7 @@ phase_2
     assert!(is_transient_lock_error("E: Could not get lock /var/lib/dpkg/lock-frontend"));
 
     let desktop = build_linux_autostart_desktop("sess-1\nBad", "/usr/local/bin/fixai");
-    assert!(desktop.contains("Exec=\"/usr/local/bin/fixai\" --resume-session sess-1 Bad"));
+    assert!(desktop.contains("Exec=\"/usr/local/bin/fixai\" --resume-session sess-1Bad"));
 
     let redacted = redact_secrets("key=nvapi-1234567890abcdef x-goog-api-key: secretvalue1234", &[]);
     assert!(!redacted.contains("nvapi-1234567890abcdef"));

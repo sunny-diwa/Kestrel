@@ -216,6 +216,7 @@ impl StatsService {
     }
 
     pub async fn upsert_alarm_rule(&self, rule: AlarmRule) -> anyhow::Result<()> {
+        rule.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(ref db) = self.db_manager {
             db.upsert_alarm_rule(&rule)?;
         }

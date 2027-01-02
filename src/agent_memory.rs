@@ -134,6 +134,20 @@ impl AgentMemoryStore {
             .chars()
             .take(800)
             .collect();
+        if safe_topic.is_empty() || safe_content.is_empty() {
+            anyhow::bail!("Agent memory topic and content must not be empty.");
+        }
+        let safe_tags: Vec<String> = tags
+            .into_iter()
+            .take(16)
+            .map(|t| {
+                redact_langsmith_text(t.trim(), &[])
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
         let safe_os = if os_name.trim().is_empty() {
             std::env::consts::OS.to_string()
         } else {
@@ -146,7 +160,7 @@ impl AgentMemoryStore {
             os_name: safe_os,
             topic: safe_topic,
             content: safe_content,
-            tags,
+            tags: safe_tags,
             source_thread_id: source_thread_id.map(|s| s.to_string()),
             hit_count: 0,
             created_at_ms: now_ms,
@@ -224,11 +238,17 @@ impl AgentMemoryStore {
         if matches.is_empty() {
             return String::new();
         }
+        static TAG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = TAG_RE.get_or_init(|| {
+            regex::Regex::new(r"(?i)</episodic_memory>").expect("valid tag regex")
+        });
         let mut lines = vec!["<episodic_memory>".to_string()];
         for m in matches {
+            let safe_topic = re.replace_all(&m.record.topic, "<\\/episodic_memory>");
+            let safe_content = re.replace_all(&m.record.content, "<\\/episodic_memory>");
             lines.push(format!(
                 "- [{} | {} | score={:.2}] {}: {}",
-                m.record.kind, m.record.os_name, m.score, m.record.topic, m.record.content
+                m.record.kind, m.record.os_name, m.score, safe_topic, safe_content
             ));
         }
         lines.push("</episodic_memory>".to_string());

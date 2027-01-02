@@ -214,7 +214,7 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PF_AVX2_INSTRUCTIONS_AVAILABLE};
@@ -294,7 +294,7 @@ mod platform {
 
     fn can_load_dll(name: &str) -> bool {
         let wide = to_wide(name);
-        match unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
+        match unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
             Ok(hmodule) => {
                 unsafe {
                     let _ = windows::Win32::Foundation::FreeLibrary(hmodule);
