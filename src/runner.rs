@@ -84,7 +84,7 @@ fn secret_redaction_rules() -> &'static Vec<(Regex, &'static str)> {
             (Regex::new(r"nvapi-[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (Regex::new(r"lsv2_[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED]"),
             (
-                Regex::new(r"(?i)(x-goog-api-key['\":\s=]+)[A-Za-z0-9._-]{8,}").unwrap(),
+                Regex::new(r#"(?i)(x-goog-api-key['":\s=]+)[A-Za-z0-9._-]{8,}"#).unwrap(),
                 "${1}[REDACTED]",
             ),
             (
