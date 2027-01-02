@@ -9,7 +9,10 @@
     {"id": "server", "path": "src/server.rs", "role": "Loopback WebSocket IPC server, Origin/Bearer auth, approval gate wiring, settings & stats endpoints", "depends_on": ["protocol", "db", "graph", "command_gate", "stats_service", "llm_factory", "llama_manager", "models_dev_manager", "offline_manifest_verifier", "external_llm_manager", "conversation_handler", "credentials", "hardware", "runner"]},
     {"id": "protocol", "path": "src/protocol.rs", "role": "Typed WSEnvelope, SequenceCounter, client/server event names and payloads", "depends_on": []},
     {"id": "state", "path": "src/state.rs", "role": "TroubleshooterState, Evidence, ConversationDelta, build_security_auditor_inputs (strips steering notes)", "depends_on": []},
-    {"id": "graph", "path": "src/graph.rs", "role": "Async state machine, max-3 parallel evidence gather, routing, post-reboot resume", "depends_on": ["nodes", "state", "db", "runner"]},
+    {"id": "graph", "path": "src/graph.rs", "role": "Async state machine, max-3 parallel evidence gather, LoopGuard, RunBudget, routing, post-reboot resume, auto-eval and memory hooks", "depends_on": ["nodes", "state", "db", "runner", "agent_memory", "evaluators", "langsmith"]},
+    {"id": "context_compactor", "path": "src/context_compactor.rs", "role": "Coding-agent incremental chat compaction, LLM + deterministic fallback, UTF-8-safe observation pruner", "depends_on": ["db", "langsmith", "llm_factory"]},
+    {"id": "agent_memory", "path": "src/agent_memory.rs", "role": "Cross-session SQLite episodic memory with lexical recall, LoopGuard oscillation detector, and RunBudget", "depends_on": ["db", "langsmith", "state"]},
+    {"id": "evaluators", "path": "src/evaluators.rs", "role": "6 deterministic evaluators, optional LLM-as-Judge, golden dataset suite runner, LangSmith feedback upload", "depends_on": ["db", "graph", "langsmith", "llm_factory", "nodes", "state"]},
     {"id": "nodes", "path": "src/nodes.rs", "role": "Diagnostic, remediation, 5 fail-closed 1st-pass auditors, 3-tier rollback, exposure tracking, verification nodes", "depends_on": ["state", "guardrails", "command_gate", "runner", "llm_factory", "hardware", "credentials", "db", "offline_manifest_verifier"]},
     {"id": "guardrails", "path": "src/guardrails.rs", "role": "Single-pass RegexSet scanner: backtick de-obfuscation, PS+Linux banned/write/external-exposure patterns", "depends_on": []},
     {"id": "command_gate", "path": "src/command_gate.rs", "role": "4-gate verifier: static checks, independent 2nd LLM read-only verifier + plain-English explanation + exposure reclose plan, ApprovalMode, timeout", "depends_on": ["guardrails", "llm_factory", "rules_win", "rules_linux"]},
@@ -17,7 +20,7 @@
     {"id": "rules_linux", "path": "config/command_rules.linux.md", "role": "Linux bash rules (command -v discovery, phase_N functions, last-resort exposure + mandatory close)", "depends_on": []},
     {"id": "runner", "path": "src/runner.rs", "role": "PS/bash command builder, watchdog, Win32 Job Object / Unix PGID guard, 0700/0600 ACLs, secret redaction, reboot handshake", "depends_on": ["guardrails", "db"]},
     {"id": "db", "path": "src/db.rs", "role": "WAL SQLite manager: sessions, config, checkpoints, alarms, command_approval_log, open_exposures", "depends_on": []},
-    {"id": "conversation_handler", "path": "src/conversation_handler.rs", "role": "Single-pass steering chat handler producing ConversationDelta", "depends_on": ["db", "llm_factory", "state"]},
+    {"id": "conversation_handler", "path": "src/conversation_handler.rs", "role": "Single-pass steering chat handler with ContextCompactor and episodic recall producing ConversationDelta", "depends_on": ["db", "llm_factory", "state", "context_compactor", "agent_memory"]},
     {"id": "credentials", "path": "src/credentials.rs", "role": "OS Credential Manager (Win/macOS keyring, Linux secret-tool over stdin + in-memory fallback)", "depends_on": []},
     {"id": "hardware", "path": "src/hardware.rs", "role": "Win32/DXGI and Linux /proc+/sys+statvfs hardware detection, 16 GB RAM gate", "depends_on": []},
     {"id": "llm_factory", "path": "src/llm_factory.rs", "role": "Pooled HTTP ChatClient (OpenAI-compat/Groq, Gemini, Anthropic, Tavily), URL validation, model validation, LangSmith LLM/tool spans", "depends_on": ["credentials", "external_llm_manager", "models_dev_manager", "langsmith"]},
@@ -48,10 +51,13 @@
     "chat_sessions",
     "conversation_log",
     "conversation_delta",
+    "conversation_compactions",
     "graph_checkpoints",
     "stats_alarm_rules",
     "stats_alarm_events",
     "command_approval_log",
-    "open_exposures"
+    "open_exposures",
+    "eval_results",
+    "agent_memory"
   ]
 }

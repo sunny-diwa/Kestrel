@@ -337,11 +337,14 @@ async fn send_batch(
     Ok(())
 }
 
-/// Async batching client that posts LangSmith runs to `{endpoint}/runs/batch`.
+/// Async batching client that posts LangSmith runs to `{endpoint}/runs/batch` and feedback to `{endpoint}/feedback`.
 pub struct LangSmithTracer {
     pub endpoint: String,
     pub project: String,
     api_key_redaction: Vec<String>,
+    http_client: reqwest::Client,
+    auth_headers: HeaderMap,
+    feedback_url: String,
     tx: mpsc::Sender<TracerCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -383,6 +386,9 @@ impl LangSmithTracer {
             .context("Failed to construct LangSmith HTTP client")?;
 
         let batch_url = format!("{validated_endpoint}/runs/batch");
+        let feedback_url = format!("{validated_endpoint}/feedback");
+        let client_for_feedback = client.clone();
+        let headers_for_feedback = headers.clone();
         let batch_size = config.batch_size.max(1);
         let flush_interval = config.flush_interval.max(Duration::from_millis(50));
         let queue_capacity = config.queue_capacity.max(1);
@@ -462,6 +468,9 @@ impl LangSmithTracer {
             endpoint: validated_endpoint,
             project,
             api_key_redaction: vec![api_key],
+            http_client: client_for_feedback,
+            auth_headers: headers_for_feedback,
+            feedback_url,
             tx,
             worker: Mutex::new(Some(worker)),
         })
@@ -566,6 +575,48 @@ impl LangSmithTracer {
         reply_rx
             .await
             .map_err(|_| anyhow::anyhow!("LangSmith flush response channel closed."))?
+    }
+
+    /// Post an evaluator score (`0.0..=1.0`) to LangSmith's `POST /feedback` API for a given run.
+    pub async fn post_feedback(
+        &self,
+        run_id: Uuid,
+        key: &str,
+        score: f64,
+        comment: &str,
+    ) -> Result<()> {
+        let clamped = score.clamp(0.0, 1.0);
+        let safe_comment = redact_langsmith_text(comment, &self.api_key_redaction);
+        let payload = json!({
+            "run_id": run_id.to_string(),
+            "key": key,
+            "score": clamped,
+            "comment": safe_comment,
+        });
+        let resp = self
+            .http_client
+            .post(&self.feedback_url)
+            .headers(self.auth_headers.clone())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "LangSmith POST /feedback request failed: {}",
+                    redact_langsmith_text(&e.to_string(), &self.api_key_redaction)
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let preview: String = body.chars().take(240).collect();
+            bail!(
+                "LangSmith POST /feedback returned HTTP {}: {}",
+                status,
+                redact_langsmith_text(&preview, &self.api_key_redaction)
+            );
+        }
+        Ok(())
     }
 
     /// Flush pending events and gracefully stop the background worker task.
@@ -759,5 +810,14 @@ pub async fn shutdown_global_tracer() {
     let tracer = global_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(t) = tracer {
         t.shutdown().await;
+    }
+}
+
+/// Best-effort upload of an evaluator feedback score onto the global LangSmith tracer.
+pub async fn post_global_feedback(run_id: Uuid, key: &str, score: f64, comment: &str) {
+    if let Some(tracer) = global_tracer() {
+        if let Err(e) = tracer.post_feedback(run_id, key, score, comment).await {
+            tracing::warn!("[LangSmith] Feedback upload failed for '{key}': {e}");
+        }
     }
 }

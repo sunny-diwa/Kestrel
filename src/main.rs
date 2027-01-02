@@ -98,6 +98,18 @@ struct Cli {
     /// Emit and flush a synthetic test trace to verify LangSmith connectivity.
     #[arg(long = "langsmith-test")]
     langsmith_test: bool,
+
+    /// Run offline golden-dataset agent evaluation cases from a JSON file and print summary.
+    #[arg(long = "eval-file")]
+    eval_file: Option<PathBuf>,
+
+    /// List recent persisted session evaluation results from SQLite.
+    #[arg(long = "eval-recent")]
+    eval_recent: bool,
+
+    /// List persisted cross-session episodic agent memories from SQLite.
+    #[arg(long = "memory-list")]
+    memory_list: bool,
 }
 
 fn parse_inject_exits(raw_values: &[String]) -> Result<HashMap<usize, i32>> {
@@ -329,6 +341,34 @@ async fn main() -> Result<()> {
     }
 
     let db_mgr = DatabaseManager::new(Some(db_path.clone()))?;
+    if let Some(ref eval_path) = cli.eval_file {
+        let raw = std::fs::read_to_string(eval_path)?;
+        let cases: Vec<fixai::evaluators::EvalCase> = serde_json::from_str(&raw)?;
+        let mut deps = RuntimeDependencies::default();
+        deps.mock_mode = true;
+        deps.auto_approve_verification = true;
+        deps.phase_timeout = 10.0;
+        let summary = fixai::evaluators::run_eval_suite(&cases, &deps).await?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        fixai::langsmith::shutdown_global_tracer().await;
+        if summary.passed < summary.total {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if cli.eval_recent {
+        let rows = db_mgr.list_eval_results(None, 50)?;
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
+    if cli.memory_list {
+        let rows = db_mgr.list_agent_memory(None, None, 100)?;
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
     if cli.stats_once {
         let stats_svc = StatsService::new(StatsConfig::default(), Some(db_mgr));
         // Prime CPU/network/disk delta counters with a short pause for accurate rates.

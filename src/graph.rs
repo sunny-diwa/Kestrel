@@ -514,6 +514,9 @@ impl GraphRunner {
                 "recursion_limit": recursion_limit,
             }),
         );
+        let trace_id = root_run
+            .as_ref()
+            .map(|rr| rr.context().trace_id.to_string());
         let result = if let Some(ref rr) = root_run {
             crate::langsmith::with_run_context(
                 rr.context(),
@@ -524,19 +527,47 @@ impl GraphRunner {
             self.run_inner(initial_state, thread_id, deps, recursion_limit)
                 .await
         };
-        if let Some(rr) = root_run {
-            match &result {
-                Ok(outcome) => rr.finish_ok(
+        if let Ok(ref outcome) = result {
+            let open_exposures = self
+                .db_manager
+                .as_ref()
+                .and_then(|db| db.list_open_exposures(true).ok())
+                .map(|rows| rows.len())
+                .unwrap_or(0);
+            let eval_report = crate::evaluators::evaluate_session(
+                &outcome.final_state,
+                &outcome.status,
+                &outcome.visited_nodes,
+                open_exposures,
+                recursion_limit,
+                trace_id.clone(),
+            );
+            crate::evaluators::persist_and_publish_evals(&eval_report, self.db_manager.as_ref())
+                .await;
+            if let Some(ref db) = self.db_manager {
+                if outcome.status != "paused" {
+                    crate::agent_memory::AgentMemoryStore::new().record_session_outcome(
+                        db,
+                        &outcome.final_state,
+                        &outcome.status,
+                    );
+                }
+            }
+            if let Some(rr) = root_run {
+                rr.finish_ok(
                     json!({
                         "status": outcome.status,
                         "paused_node": outcome.paused_node,
                         "problem_resolved": outcome.final_state.problem_resolved,
                         "visited_nodes": outcome.visited_nodes,
+                        "eval_overall_score": eval_report.overall_score,
+                        "eval_all_passed": eval_report.all_passed,
                     }),
                     None,
-                ),
-                Err(e) => rr.finish_err(&e.to_string(), None),
+                );
             }
+        } else if let (Err(ref e), Some(rr)) = (&result, root_run) {
+            rr.finish_err(&e.to_string(), None);
         }
         crate::langsmith::flush_global_tracer().await;
         self.stop_signal.set_running(false);
@@ -572,9 +603,58 @@ impl GraphRunner {
 
         let mut visited_nodes = Vec::new();
         let mut steps = 0usize;
+        let mut loop_guard = crate::agent_memory::LoopGuard::default();
+        let budget = crate::agent_memory::RunBudget::default();
 
         while current_node != "END" && steps < recursion_limit {
             steps += 1;
+
+            if let Some(budget_reason) = budget.check_exceeded() {
+                if let Some(db) = &self.db_manager {
+                    let _ = db.save_checkpoint(thread_id, &state, Some(&current_node));
+                    let _ = db.update_session_status(thread_id, "paused", None, None);
+                }
+                self.emit(
+                    "paused",
+                    json!({
+                        "node": current_node,
+                        "reason": "run_budget_exceeded",
+                        "detail": budget_reason,
+                        "disable_resume": false
+                    }),
+                )
+                .await;
+                return Ok(RunnerOutcome {
+                    status: "paused".to_string(),
+                    paused_node: Some(current_node),
+                    final_state: state,
+                    visited_nodes,
+                });
+            }
+
+            if let Some(loop_reason) = loop_guard.observe(&current_node, &state) {
+                tracing::warn!("[LoopGuard] {loop_reason}");
+                if let Some(db) = &self.db_manager {
+                    let _ = db.save_checkpoint(thread_id, &state, Some(&current_node));
+                    let _ = db.update_session_status(thread_id, "paused", None, None);
+                }
+                self.emit(
+                    "paused",
+                    json!({
+                        "node": current_node,
+                        "reason": "loop_guard_triggered",
+                        "detail": loop_reason,
+                        "disable_resume": false
+                    }),
+                )
+                .await;
+                return Ok(RunnerOutcome {
+                    status: "paused".to_string(),
+                    paused_node: Some(current_node),
+                    final_state: state,
+                    visited_nodes,
+                });
+            }
 
             if current_node == "parallel_gather" {
                 self.run_parallel_gather(&mut state, deps, &mut visited_nodes)

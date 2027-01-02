@@ -7,6 +7,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::agent_memory::AgentMemoryStore;
+use crate::context_compactor::{CompactionConfig, ContextCompactor, PromptWindow};
 use crate::db::DatabaseManager;
 use crate::llm_factory::{invoke_structured_json, ChatClient};
 use crate::state::{ConversationDelta, TroubleshooterState};
@@ -210,11 +212,13 @@ pub fn extract_mock_delta(user_text: &str) -> ConversationTurnOutput {
     }
 }
 
-/// Handles user steering chat in a single LLM pass and stages `ConversationDelta`.
+/// Handles user steering chat in a single LLM pass, compacts long histories, and stages `ConversationDelta`.
 pub struct ConversationHandler {
     pub llm: Option<Arc<dyn ChatClient>>,
     pub db_manager: Option<DatabaseManager>,
     pub mock_mode: bool,
+    pub compactor: ContextCompactor,
+    pub memory: AgentMemoryStore,
 }
 
 impl ConversationHandler {
@@ -227,7 +231,21 @@ impl ConversationHandler {
             llm,
             db_manager,
             mock_mode,
+            compactor: ContextCompactor::new(CompactionConfig::default()),
+            memory: AgentMemoryStore::new(),
         }
+    }
+
+    /// Force an immediate compaction pass over aged chat turns for `thread_id`.
+    pub async fn compact_now(&self, thread_id: &str, problem_hint: &str) -> Result<Option<PromptWindow>> {
+        let Some(db) = self.db_manager.as_ref() else {
+            return Ok(None);
+        };
+        let win = self
+            .compactor
+            .compact_now(thread_id, problem_hint, db, self.llm.as_deref(), self.mock_mode)
+            .await?;
+        Ok(Some(win))
     }
 
     fn next_turn_index(&self, thread_id: &str) -> i64 {
@@ -396,17 +414,58 @@ impl ConversationHandler {
 
         let output = if let (Some(llm), false) = (&self.llm, self.mock_mode) {
             let compact = build_compact_state_context(state);
-            let recent = self.recent_turns(thread_id, 6);
+            let problem_hint = state
+                .and_then(|s| s.exact_problem.as_deref().or(Some(s.user_message.as_str())))
+                .unwrap_or("");
+            let window = self
+                .compactor
+                .build_prompt_window(
+                    thread_id,
+                    problem_hint,
+                    self.db_manager.as_ref(),
+                    Some(llm.as_ref()),
+                    self.mock_mode,
+                    false,
+                )
+                .await
+                .unwrap_or_else(|_| PromptWindow {
+                    compaction: None,
+                    recent_turns: self.recent_turns(thread_id, 6),
+                    did_compact: false,
+                    estimated_tokens: 0,
+                });
+            let memory_block = match self.db_manager.as_ref() {
+                Some(db) => {
+                    let os_filter = state.map(|s| s.os_name.as_str());
+                    self.memory
+                        .recall(db, &format!("{problem_hint} {cleaned}"), os_filter, 3)
+                        .map(|m| AgentMemoryStore::format_for_prompt(&m))
+                        .unwrap_or_default()
+                }
+                None => String::new(),
+            };
+            let compacted_block = window.render_compacted_memory();
+            let mut prompt_sections = vec![format!(
+                "Compact State Summary:\n{}",
+                serde_json::to_string_pretty(&compact).unwrap_or_default()
+            )];
+            if !compacted_block.is_empty() {
+                prompt_sections.push(compacted_block);
+            }
+            if !memory_block.is_empty() {
+                prompt_sections.push(memory_block);
+            }
+            prompt_sections.push(format!(
+                "Recent Turns:\n{}\n\nNew User Message: {cleaned}",
+                serde_json::to_string_pretty(&window.recent_turns).unwrap_or_default(),
+            ));
             let mut out: ConversationTurnOutput = invoke_structured_json(
                 llm.as_ref(),
-                "You are FixAI's conversation steering assistant. You never execute PowerShell directly. \
+                "You are FixAI's conversation steering assistant. You never execute shell commands directly. \
                  In a single pass, reply concisely to the user and extract a structured ConversationDelta \
-                 reflecting any rejections, suggested hypotheses/solutions, steering_notes, or approval decisions.",
-                &format!(
-                    "Compact State Summary:\n{}\n\nRecent Turns:\n{}\n\nNew User Message: {cleaned}",
-                    serde_json::to_string_pretty(&compact).unwrap_or_default(),
-                    serde_json::to_string_pretty(&recent).unwrap_or_default(),
-                ),
+                 reflecting any rejections, suggested hypotheses/solutions, steering_notes, or approval decisions. \
+                 Respect any rejected/failed approaches recorded in compacted_memory or episodic_memory.",
+                &prompt_sections.join("\n\n"),
                 r#"{"reply_text": "string", "proposed_delta": {"reject_current_solution": false, "reject_current_hypothesis": false, "reject_reason": null, "suggested_hypotheses": [], "suggested_solutions": [], "steering_notes": null, "decision": null, "decision_reason": null, "proceed_without_rollback_approved": null, "increase_max_hypothesis_tries": null}, "proposed_changes_summary": []}"#,
             )
             .await?;
@@ -435,18 +494,51 @@ impl ConversationHandler {
                 refined_problem: None,
             }
         } else if let (Some(llm), false) = (&self.llm, self.mock_mode) {
-            let recent = self.recent_turns(thread_id, 10);
+            let window = self
+                .compactor
+                .build_prompt_window(
+                    thread_id,
+                    cleaned,
+                    self.db_manager.as_ref(),
+                    Some(llm.as_ref()),
+                    self.mock_mode,
+                    false,
+                )
+                .await
+                .unwrap_or_else(|_| PromptWindow {
+                    compaction: None,
+                    recent_turns: self.recent_turns(thread_id, 10),
+                    did_compact: false,
+                    estimated_tokens: 0,
+                });
+            let memory_block = match self.db_manager.as_ref() {
+                Some(db) => self
+                    .memory
+                    .recall(db, cleaned, None, 3)
+                    .map(|m| AgentMemoryStore::format_for_prompt(&m))
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            let compacted_block = window.render_compacted_memory();
+            let mut prompt_sections = Vec::new();
+            if !compacted_block.is_empty() {
+                prompt_sections.push(compacted_block);
+            }
+            if !memory_block.is_empty() {
+                prompt_sections.push(memory_block);
+            }
+            prompt_sections.push(format!(
+                "Recent Turns:\n{}\n\nNew User Message: {cleaned}",
+                serde_json::to_string_pretty(&window.recent_turns).unwrap_or_default()
+            ));
             let mut parsed: PreDiagnosticChatOutput = invoke_structured_json(
                 llm.as_ref(),
-                "You are FixAI, a helpful Windows troubleshooting assistant chatting with the user \
+                "You are Kestrel, a helpful OS troubleshooting assistant chatting with the user \
                  before running any diagnostics or system commands. Have a natural, concise conversation \
-                 to understand their Windows/PC problem. If not yet clearly defined, set problem_defined=false \
+                 to understand their OS/PC problem. If not yet clearly defined, set problem_defined=false \
                  and ask a brief clarifying question. Once clearly defined, set problem_defined=true with a \
                  1-sentence refined_problem and invite the user to click 'Start Troubleshooting'.",
-                &format!(
-                    "Recent Turns:\n{}\n\nNew User Message: {cleaned}",
-                    serde_json::to_string_pretty(&recent).unwrap_or_default()
-                ),
+                &prompt_sections.join("\n\n"),
                 r#"{"reply_text": "string", "problem_defined": false, "refined_problem": null}"#,
             )
             .await?;
