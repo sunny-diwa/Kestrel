@@ -814,7 +814,7 @@ impl CommandApprovalGate {
         }
 
         struct PendingGuard<'a> {
-            pending: &'a AsyncMutex<HashMap<String, PendingApprovalEntry>>,
+            pending: &'a Mutex<HashMap<String, PendingApprovalEntry>>,
             id: String,
             armed: bool,
         }
