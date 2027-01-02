@@ -16,7 +16,7 @@ use crate::command_gate::{
     CommandApprovalLogEntry, OpenExposureRecord,
 };
 use crate::credentials::get_api_key;
-use crate::db::get_program_data_dir;
+use crate::db::{get_program_data_dir, is_safe_thread_id};
 use crate::guardrails::check_script_guardrails;
 use crate::hardware::{detect_hardware, HardwareInfo};
 use crate::llm_factory::{invoke_structured_json, tavily_search, ChatClient};
@@ -166,21 +166,25 @@ fn gate_now_unix_ms() -> i64 {
 
 /// Run static guardrails, static read/write analysis, independent 2nd-pass LLM verification,
 /// and per-command user approval according to the active `ApprovalMode`.
-async fn authorize_command_execution(
+pub(crate) async fn authorize_command_execution(
     thread_id: &str,
     node: &str,
     script: &str,
     deps: &RuntimeDependencies,
 ) -> Result<(), String> {
     let Some(gate) = &deps.approval_gate else {
-        if !deps.mock_mode {
-            tracing::warn!(
-                "authorize_command_execution invoked on node `{node}` without an approval_gate in non-mock mode"
-            );
-        }
         let g = check_script_guardrails(Some(script));
         if !g.allowed {
             return Err(g.violations.join("; "));
+        }
+        if !deps.mock_mode {
+            tracing::error!(
+                "authorize_command_execution invoked on node `{node}` without an approval_gate in non-mock mode; failing closed"
+            );
+            return Err(
+                "Command approval gate is unavailable; refusing command execution without verification and approval."
+                    .to_string(),
+            );
         }
         return Ok(());
     };
@@ -541,11 +545,22 @@ pub fn get_program_data_staging_dir(thread_id: &str, deps: &RuntimeDependencies)
         .program_data_dir
         .clone()
         .unwrap_or_else(get_program_data_dir);
-    base.join("staging").join(thread_id)
+    let safe_id = if is_safe_thread_id(thread_id) {
+        thread_id.to_string()
+    } else {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(thread_id.as_bytes()));
+        format!("invalid-{}", &hash[..16])
+    };
+    base.join("staging").join(safe_id)
 }
 
 fn ensure_program_data_staging_dir(thread_id: &str, deps: &RuntimeDependencies) -> PathBuf {
     let t3_dir = get_program_data_staging_dir(thread_id, deps);
+    if !is_safe_thread_id(thread_id) {
+        tracing::warn!("Refusing to create staging dir for unsafe thread_id");
+        return t3_dir;
+    }
     let _ = fs::create_dir_all(&t3_dir);
     restrict_administrators_acl(&t3_dir, true);
     t3_dir
@@ -554,6 +569,10 @@ fn ensure_program_data_staging_dir(thread_id: &str, deps: &RuntimeDependencies) 
 /// Remove temporary snapshot/staging dirs after resolution or clean rollback.
 /// Preserves `phase.txt` and redacted `log.txt` until `delete_session`.
 pub fn cleanup_session_staging(thread_id: &str, deps: &RuntimeDependencies) {
+    if !is_safe_thread_id(thread_id) {
+        tracing::warn!("Refusing to clean staging dir for unsafe thread_id");
+        return;
+    }
     let session_dir = get_session_dir(thread_id, deps.session_base_dir.as_deref());
     if session_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&session_dir) {
@@ -962,27 +981,32 @@ pub async fn run_evidence_subgraph(
                 ev.stdout_or_stderr = reason;
             }
             Ok(()) => {
-                let _permit = deps.evidence_semaphore.acquire().await.ok();
-                if let Ok(res) = run_phase_with_watchdog(
-                    build_shell_command(&exec_code),
-                    1,
-                    1,
-                    deps.phase_timeout.min(120.0),
-                    Some(&exec_code),
-                    None,
-                    false,
-                    exec.as_ref(),
-                )
-                .await
-                {
-                    let combined = if res.exit_code == 0 {
-                        res.stdout
-                    } else if !res.stderr.is_empty() {
-                        res.stderr
-                    } else {
-                        res.stdout
-                    };
-                    ev.stdout_or_stderr = combined.trim().to_string();
+                if deps.dry_run {
+                    ev.stdout_or_stderr =
+                        format!("[DRY RUN] Evidence command validated but not executed:\n{exec_code}");
+                } else {
+                    let _permit = deps.evidence_semaphore.acquire().await.ok();
+                    if let Ok(res) = run_phase_with_watchdog(
+                        build_shell_command(&exec_code),
+                        1,
+                        1,
+                        deps.phase_timeout.min(120.0),
+                        Some(&exec_code),
+                        None,
+                        false,
+                        exec.as_ref(),
+                    )
+                    .await
+                    {
+                        let combined = if res.exit_code == 0 {
+                            res.stdout
+                        } else if !res.stderr.is_empty() {
+                            res.stderr
+                        } else {
+                            res.stdout
+                        };
+                        ev.stdout_or_stderr = combined.trim().to_string();
+                    }
                 }
             }
         }
@@ -2072,7 +2096,27 @@ pub async fn node_script_runner(
     let mut all_stderr = Vec::new();
     let mut tier2_rb_output: Option<Value> = None;
 
-    for idx in start_phase..=total_phases {
+    if total_phases == 0 || start_phase == 0 || start_phase > total_phases {
+        let msg = format!(
+            "Invalid phase index {start_phase} for script with {total_phases} phase(s)."
+        );
+        all_stderr.push(msg.clone());
+        last_result = Some(PhaseResult {
+            exit_code: 99,
+            stdout: String::new(),
+            stderr: msg.clone(),
+            classification: "fatal".to_string(),
+            fatal: true,
+            retryable: false,
+            reboot_requested: false,
+            timed_out: false,
+            reason: msg,
+            phase_index: start_phase.max(1),
+            duration_seconds: 0.0,
+            denied_by_user: false,
+        });
+    } else {
+        for idx in start_phase..=total_phases {
         let mut phase_script = phase_scripts[idx - 1].clone();
         if use_wrapper {
             if cfg!(windows) && !phase_script.contains("$ErrorActionPreference") {
@@ -2236,17 +2280,18 @@ pub async fn node_script_runner(
             }
         }
     }
+    }
 
     let mut out_val = serde_json::to_value(last_result.unwrap_or(PhaseResult {
-        exit_code: 0,
+        exit_code: 99,
         stdout: String::new(),
-        stderr: String::new(),
-        classification: "success".to_string(),
-        fatal: false,
+        stderr: "No remediation phases executed.".to_string(),
+        classification: "fatal".to_string(),
+        fatal: true,
         retryable: false,
         reboot_requested: false,
         timed_out: false,
-        reason: String::new(),
+        reason: "No remediation phases executed.".to_string(),
         phase_index: 1,
         duration_seconds: 0.0,
         denied_by_user: false,
@@ -2359,6 +2404,33 @@ pub async fn node_auto_rollback(
             "exit_code": 99,
             "succeeded": false,
             "stderr": reason
+        });
+        state.rollback_output = Some(out.clone());
+        state.ready_to_pause = true;
+        state.paused_node = Some("auto_rollback".to_string());
+        return json!({
+            "rollback_exec_retries": state.rollback_exec_retries,
+            "rollback_output": out,
+            "ready_to_pause": true,
+            "paused_node": "auto_rollback"
+        });
+    }
+    if deps.dry_run {
+        let out = json!({
+            "exit_code": 0,
+            "succeeded": false,
+            "dry_run": true,
+            "stdout": format!("[DRY RUN] Rollback script validated and authorized, not executed:\n{rb_code}"),
+            "stderr": "",
+            "classification": "dry_run",
+            "fatal": false,
+            "retryable": false,
+            "reboot_requested": false,
+            "timed_out": false,
+            "reason": "Dry run mode — rollback was not executed",
+            "phase_index": 1,
+            "duration_seconds": 0.0,
+            "denied_by_user": false
         });
         state.rollback_output = Some(out.clone());
         state.ready_to_pause = true;

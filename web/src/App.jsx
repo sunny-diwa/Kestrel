@@ -658,12 +658,27 @@ export function App() {
   };
 
   const handleAnswerQuestion = (qid, label) => {
+    const q = pendingQuestion;
     setPendingQuestion(null);
     if (!demoMode && wsStatus === 'connected') {
-      if (label === 'Solved') ipcRef.current.send('problem_solved', {});
-      else if (label === 'Still broken') ipcRef.current.send('problem_not_solved', {});
-      else if (label === 'Yes' || label.startsWith('Allow')) ipcRef.current.send('yes_reply', { question_id: qid });
-      else ipcRef.current.send('no_reply', { question_id: qid });
+      if (label === 'Solved') {
+        ipcRef.current.send('problem_solved', {});
+      } else if (label === 'Still broken') {
+        ipcRef.current.send('problem_not_solved', {});
+      } else if (qid === 'start_troubleshooting' || label === 'Start Troubleshooting') {
+        ipcRef.current.send('start', {
+          problem: q?.refined_problem || q?.text || '',
+          thread_id: q?.thread_id || undefined,
+        });
+      } else if (
+        label === 'Resume Session' ||
+        label === 'Yes' ||
+        label.startsWith('Allow')
+      ) {
+        ipcRef.current.send('yes_reply', { question_id: qid });
+      } else {
+        ipcRef.current.send('no_reply', { question_id: qid });
+      }
     } else {
       setAgentStatus('idle');
       setHypotheses((prev) => prev.map((h) => ({ ...h, status: label === 'Solved' ? 'succeeded' : 'rejected' })));

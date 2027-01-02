@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::db::{DatabaseManager, EvalResultRow};
+use crate::db::{is_safe_thread_id, DatabaseManager, EvalResultRow};
 use crate::graph::{GraphRunner, DEFAULT_RECURSION_LIMIT};
 use crate::langsmith::{post_global_feedback, start_global_run, with_run_context, RunType};
 use crate::llm_factory::{invoke_structured_json, ChatClient};
@@ -525,18 +525,46 @@ pub async fn run_eval_suite(
     let mut results = Vec::with_capacity(cases.len());
     let mut eval_totals: BTreeMap<String, (f64, usize)> = BTreeMap::new();
 
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     for case in cases {
+        if !is_safe_thread_id(&case.id) {
+            results.push(EvalCaseResult {
+                id: case.id.clone(),
+                passed: false,
+                status: "invalid_case_id".to_string(),
+                steps: 0,
+                overall_score: 0.0,
+                failures: vec![format!(
+                    "unsafe eval case id '{}' (must match [A-Za-z0-9._-]+ without '..')",
+                    case.id
+                )],
+                report: SessionEvalReport {
+                    thread_id: String::new(),
+                    trace_id: None,
+                    overall_score: 0.0,
+                    all_passed: false,
+                    scores: Vec::new(),
+                },
+            });
+            continue;
+        }
         let mut deps = base_deps.clone();
         deps.inject_exits = case.inject_exits.clone();
         let tid = format!("bench-{}-{}", case.id, &Uuid::new_v4().simple().to_string()[..8]);
-        let isolated_dir = if deps.mock_mode && deps.session_base_dir.is_none() {
+        let _dir_guard = if deps.mock_mode && deps.session_base_dir.is_none() {
             let d = std::env::temp_dir().join(format!("kestrel-{tid}"));
             let _ = std::fs::create_dir_all(&d);
             deps.session_base_dir = Some(d.clone());
             if deps.program_data_dir.is_none() {
                 deps.program_data_dir = Some(d.clone());
             }
-            Some(d)
+            Some(TempDirGuard(d))
         } else {
             None
         };
@@ -547,9 +575,7 @@ pub async fn run_eval_suite(
         let outcome = runner
             .run(Some(init_state), &tid, &deps, DEFAULT_RECURSION_LIMIT)
             .await?;
-        if let Some(d) = isolated_dir {
-            let _ = std::fs::remove_dir_all(d);
-        }
+        drop(_dir_guard);
 
         let report = evaluate_session(
             &outcome.final_state,

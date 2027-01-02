@@ -287,11 +287,22 @@ async fn run_mock_diagnostic(
     Ok(1)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Load .env and apply --storage-dir before starting the multi-threaded Tokio runtime
+    // so std::env::set_var cannot race with worker threads.
     load_dotenv_if_present();
     let cli = Cli::parse();
 
+    if let Some(ref storage) = cli.storage_dir {
+        std::env::set_var("KESTREL_STORAGE_DIR", storage);
+        std::env::set_var("FIXAI_STORAGE_DIR", storage);
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     if cli.groq_test {
         let model = resolve_groq_model();
         let base_url = resolve_groq_base_url();
@@ -328,10 +339,6 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
         return Ok(());
-    }
-
-    if let Some(ref storage) = cli.storage_dir {
-        std::env::set_var("FIXAI_STORAGE_DIR", storage);
     }
 
     let is_dev = cli.dev || std::env::var("NODE_ENV").as_deref() == Ok("development");
