@@ -580,14 +580,7 @@ pub fn build_shell_command(script_text: &str) -> Vec<String> {
     {
         build_powershell_command(script_text)
     }
-    #[cfg(target_os = "macos")]
-    {
-        "set -eu; \
-         ifconfig 2>/dev/null | grep -q 'status: active' || { echo 'No active network interface detected' >&2; exit 99; }; \
-         dscacheutil -q host -a name localhost >/dev/null 2>&1 || { echo 'Localhost DNS check failed' >&2; exit 99; }; \
-         exit 0"
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         build_bash_command(script_text)
     }
